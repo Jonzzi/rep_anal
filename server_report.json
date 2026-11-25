@@ -1,0 +1,265 @@
+{
+  "base_url": "http://192.168.1.105:1337/v1",
+  "server_kind": "OpenAI-совместимый (тип не определён)",
+  "reachable": true,
+  "model_declared": "mradermacher/Qwen3_5-9B-Coder_IQ4_XS",
+  "model_served": [
+    "mradermacher/Qwen3_5-9B-Coder_IQ4_XS",
+    "sentence-transformer-mini"
+  ],
+  "model_match": true,
+  "n_ctx": null,
+  "n_ctx_source": "",
+  "n_ctx_per_slot": null,
+  "n_batch": null,
+  "n_ubatch": null,
+  "parallel_slots": null,
+  "total_slots": null,
+  "default_sampling": {},
+  "chat_template_head": "",
+  "server_flags": {},
+  "build_info": {},
+  "endpoints": {
+    "models": {
+      "url": "http://192.168.1.105:1337/v1/models",
+      "status": 200,
+      "kind": "dict",
+      "body": {
+        "data": [
+          {
+            "context_length": 172288,
+            "created": 1,
+            "id": "mradermacher/Qwen3_5-9B-Coder_IQ4_XS",
+            "meta": {
+              "n_ctx": 172288
+            },
+            "object": "model",
+            "owned_by": "llama.cpp-upstream"
+          },
+          {
+            "created": 1,
+            "id": "sentence-transformer-mini",
+            "object": "model",
+            "owned_by": "atomic-embedding"
+          }
+        ],
+        "object": "list"
+      }
+    },
+    "model_detail": {
+      "url": "http://192.168.1.105:1337/v1/models/mradermacher/Qwen3_5-9B-Coder_IQ4_XS",
+      "status": 404,
+      "kind": "str",
+      "error": "Not Found"
+    },
+    "props": {
+      "url": "http://192.168.1.105:1337/props",
+      "status": 404,
+      "kind": "str",
+      "error": "Not Found"
+    },
+    "health": {
+      "url": "http://192.168.1.105:1337/health",
+      "status": 404,
+      "kind": "str",
+      "error": "Not Found"
+    },
+    "slots": {
+      "url": "http://192.168.1.105:1337/slots",
+      "status": 404,
+      "kind": "str",
+      "error": "Not Found"
+    },
+    "metrics": {
+      "url": "http://192.168.1.105:1337/metrics",
+      "status": 400,
+      "kind": "str",
+      "error": "Missing 'model' query parameter (use ?model=<model_id>)"
+    },
+    "version": {
+      "url": "http://192.168.1.105:1337/v1/version",
+      "status": 404,
+      "kind": "str",
+      "error": "Not Found"
+    },
+    "api_version": {
+      "url": "http://192.168.1.105:1337/api/version",
+      "status": 404,
+      "kind": "str",
+      "error": "Not Found"
+    },
+    "api_tags": {
+      "url": "http://192.168.1.105:1337/api/tags",
+      "status": 404,
+      "kind": "str",
+      "error": "Not Found"
+    },
+    "api_show": {
+      "url": "http://192.168.1.105:1337/api/show",
+      "status": 404,
+      "kind": "str",
+      "error": "Not Found"
+    }
+  },
+  "raw_props": {},
+  "measurements": {
+    "baseline": {
+      "ok": true,
+      "status": 200,
+      "elapsed_s": 1.55,
+      "content_chars": 0,
+      "content_head": "",
+      "reasoning_chars": 215,
+      "reasoning_tail": "Thinking Process:\n\n1.  **Analyze the Request:**\n    *   Input: \"Ответь одним словом: готов\" (Answer in one word: ready).\n    *   Constraint: \"Ответь одним словом\" (Answer in one word).\n    *   Target word: \"готов\" (",
+      "think_blocks": 0,
+      "think_chars": 0,
+      "finish_reason": "length",
+      "prompt_tokens": 16,
+      "completion_tokens": 64,
+      "usage": {
+        "completion_tokens": 64,
+        "prompt_tokens": 16,
+        "total_tokens": 80,
+        "prompt_tokens_details": {
+          "cached_tokens": 0
+        }
+      },
+      "timings": {
+        "cache_n": 0,
+        "prompt_n": 16,
+        "prompt_ms": 412.544,
+        "prompt_per_token_ms": 25.784,
+        "prompt_per_second": 38.78374185541421,
+        "predicted_n": 64,
+        "predicted_ms": 1126.975,
+        "predicted_per_token_ms": 17.888492063492063,
+        "predicted_per_second": 55.90186117704475
+      },
+      "served_model": "mradermacher/Qwen3_5-9B-Coder_IQ4_XS"
+    },
+    "thinking": {
+      "thinking_on": {
+        "ok": true,
+        "status": 200,
+        "content_chars": 3,
+        "reasoning_chars": 795,
+        "think_blocks": 0,
+        "think_chars": 0,
+        "finish_reason": "stop",
+        "completion_tokens": 331,
+        "reasoning_tail": " 23 = 460 - 69 = 391.\n    *   Result: 391.\n\n3.  **Format the Output:**\n    *   The user asked to answer with a number (\"Ответь числом\").\n    *   So, just \"391\".\n\n4.  **Final Check:**\n    *   Does it meet the constraint? Yes.\n    *   Is the math correct? Yes.\n\n5.  **Construct Final Response:** 391.cw",
+        "error": null
+      },
+      "thinking_off": {
+        "ok": true,
+        "status": 200,
+        "content_chars": 3,
+        "reasoning_chars": 0,
+        "think_blocks": 0,
+        "think_chars": 0,
+        "finish_reason": "stop",
+        "completion_tokens": 4,
+        "reasoning_tail": "",
+        "error": null
+      }
+    },
+    "output_budget": [
+      {
+        "cap": 512,
+        "ok": true,
+        "status": 200,
+        "completion_tokens": 512,
+        "finish_reason": "length",
+        "content_chars": 0,
+        "error": ""
+      },
+      {
+        "cap": 2048,
+        "ok": true,
+        "status": 200,
+        "completion_tokens": 2048,
+        "finish_reason": "length",
+        "content_chars": 0,
+        "error": ""
+      },
+      {
+        "cap": 6144,
+        "ok": true,
+        "status": 200,
+        "completion_tokens": 4526,
+        "finish_reason": "stop",
+        "content_chars": 1891,
+        "error": ""
+      },
+      {
+        "cap": 12000,
+        "ok": true,
+        "status": 200,
+        "completion_tokens": 4526,
+        "finish_reason": "stop",
+        "content_chars": 1891,
+        "error": ""
+      },
+      {
+        "cap": 16384,
+        "ok": true,
+        "status": 200,
+        "completion_tokens": 4526,
+        "finish_reason": "stop",
+        "content_chars": 1891,
+        "error": ""
+      }
+    ],
+    "context": [
+      {
+        "requested_tokens": 2000,
+        "ok": true,
+        "status": 200,
+        "prompt_tokens": 1210,
+        "error": ""
+      },
+      {
+        "requested_tokens": 8000,
+        "ok": true,
+        "status": 200,
+        "prompt_tokens": 4810,
+        "error": ""
+      },
+      {
+        "requested_tokens": 16000,
+        "ok": true,
+        "status": 200,
+        "prompt_tokens": 9610,
+        "error": ""
+      },
+      {
+        "requested_tokens": 24000,
+        "ok": true,
+        "status": 200,
+        "prompt_tokens": 14410,
+        "error": ""
+      },
+      {
+        "requested_tokens": 32000,
+        "ok": true,
+        "status": 200,
+        "prompt_tokens": 19210,
+        "error": ""
+      },
+      {
+        "requested_tokens": 48000,
+        "ok": true,
+        "status": 200,
+        "prompt_tokens": 28810,
+        "error": ""
+      }
+    ]
+  },
+  "notes": [
+    "n_ctx из конфигурации получить не удалось. Запустите с --measure для измерения предела зондами.",
+    "Флаг enable_thinking управляет размышлением: при true размышление есть, при false отсутствует.",
+    "Сервер принимает max_tokens до 16384 (проверено: 512, 2048, 6144, 12000, 16384).",
+    "Подтверждённый приём входа: не менее 28810 токенов."
+  ],
+  "errors": []
+}

@@ -1,0 +1,391 @@
+# ═══════════════════════════════════════════════════════════════
+#  Профили продуктов repo-analyzer
+#
+#  Назначения профилей LLM (llm_profile) читаются из llm.profiles
+#  в config.yaml. При отсутствии назначения применяется умолчание
+#  продукта (default_section_profile / plan_profile) или prose.
+#
+#  ПРАВКИ УРОВНЯ 1:
+#   1.2 required_facts — обязательные разделы ДОСЬЕ для продукта.
+#       Пустой раздел означает «не собиралось», а не «проверено — нет».
+#       Исследователь добирает недостающие инструменты вместо завершения;
+#       main.py объявляет пробелы перед планированием и в итоге прогона.
+#       Допустимые имена: tree, modules, deps, excerpts, search,
+#       interfaces, dataflow, environment, datafiles, documentation, subsystems.
+#   1.3 needs: documentation — роли, которые физически не могут быть
+#       написаны из кода. Требования к техническим средствам, условия
+#       применения, назначение системы берутся из проектной документации
+#       (read_docs), а код служит для проверки реализации.
+# ═══════════════════════════════════════════════════════════════
+
+products:
+
+  # ─────────────────────────────────────────────────────────────
+  #  Техническая документация (README.md)
+  # ─────────────────────────────────────────────────────────────
+  doc:
+    output_file: "README.md"
+    title: "Техническая документация"
+    style_prompt: "prompts/doc_style.txt"
+    plan_prompt: "prompts/plan_doc.txt"
+    section_prompt: "prompts/section_generic.txt"
+    explore_task: "prompts/explore_task_doc.txt"
+
+    max_sections: 10
+    min_sections: 3
+    allow_extra_roles: true
+    section_max_chars: 8000
+    retries: 2
+    language: "ru"
+
+    plan_profile: structured
+    default_section_profile: prose
+
+    # Правка 1.2: без этих разделов досье неполно для README
+    required_facts:
+      - interfaces          # способ вызова, точки входа
+      - datafiles           # параметры настройки
+      - environment         # требования к окружению
+      - documentation       # проектная документация как источник фактов
+
+    required_roles: [overview, structure, architecture, dependencies, quickstart, configuration]
+    role_order: [overview, structure, architecture, dependencies, quickstart, configuration]
+
+    roles:
+      overview:
+        description: "Общее описание проекта, назначение и область применения"
+        # Правка 1.3: назначение берётся из документации, не из имён файлов
+        needs: [documentation, modules, deps]
+        min_chars: 400
+        tables: [documentation]
+      structure:
+        description: "Структура репозитория, каталоги и ключевые файлы"
+        needs: [tree, modules]
+        min_chars: 400
+        tables: [modules, classes]
+      architecture:
+        description: "Архитектура системы, взаимодействие компонентов, диаграмма классов"
+        needs: [modules, deps, documentation]
+        min_chars: 500
+        mermaid: class_diagram
+      dependencies:
+        description: "Внешние зависимости и требования к окружению"
+        needs: [deps, environment, documentation]
+        min_chars: 300
+        tables: [dependencies]
+      quickstart:
+        description: "Инструкция по установке и первому запуску"
+        # Способ развёртывания описан в документации, а не выводится из кода
+        needs: [documentation, interfaces, deps]
+        min_chars: 300
+      configuration:
+        description: "Параметры настройки и конфигурационные файлы"
+        needs: [datafiles, documentation]
+        min_chars: 300
+        tables: [configuration]
+
+    fallback_sections:
+      - id: overview
+        role: overview
+        title: "Общие сведения"
+        goal: "Описание назначения проекта и области применения."
+      - id: structure
+        role: structure
+        title: "Структура проекта"
+        goal: "Описание каталогов и ключевых файлов репозитория."
+      - id: architecture
+        role: architecture
+        title: "Архитектура"
+        goal: "Описание взаимодействия компонентов системы."
+      - id: dependencies
+        role: dependencies
+        title: "Зависимости"
+        goal: "Перечень внешних зависимостей и требований."
+      - id: quickstart
+        role: quickstart
+        title: "Быстрый старт"
+        goal: "Инструкция по установке и запуску."
+      - id: configuration
+        role: configuration
+        title: "Настройка"
+        goal: "Описание параметров конфигурации."
+
+  # ─────────────────────────────────────────────────────────────
+  #  Код-ревью (CODE_REVIEW.md)
+  # ─────────────────────────────────────────────────────────────
+  review:
+    output_file: "CODE_REVIEW.md"
+    title: "Отчёт код-ревью"
+    style_prompt: "prompts/review_style.txt"
+    plan_prompt: "prompts/plan_review.txt"
+    section_prompt: "prompts/section_generic.txt"
+    explore_task: "prompts/explore_task_review.txt"
+
+    max_sections: 12
+    min_sections: 3
+    allow_extra_roles: false
+    section_max_chars: 10000
+    retries: 2
+    language: "ru"
+
+    plan_profile: structured
+    default_section_profile: prose
+
+    # Правка 1.2: ревью утверждает о дефектах — ему нужны свидетельства.
+    # documentation НЕ обязательна: ревью возможно и без неё.
+    # excerpts добираются автоматически по инвентарю (agent._queue_excerpt_reads).
+    required_facts:
+      - interfaces          # иначе ложные секции «отсутствие точек входа»
+      - dataflow            # операции чтения/записи для оценки надёжности
+      - environment         # внешние связи и запуск процессов
+      - excerpts            # фрагменты кода — доказательства утверждений
+
+    required_roles: [summary, problems, recommendations]
+    role_order: [problems, summary, recommendations]
+
+    roles:
+      summary:
+        description: "Общая оценка качества кода и статистика проблем"
+        needs: [modules, deps]
+        min_chars: 400
+        depends_on: [problems]
+        llm_profile: synthesis
+      problems:
+        description: "Выявленные проблемы с доказательствами в виде ссылок на код"
+        needs: [excerpts, modules]
+        min_chars: 600
+        citations: true
+        # llm_profile: analysis   ← включить после замера P4
+      recommendations:
+        description: "Приоритизированные действия по устранению проблем"
+        needs: [modules]
+        min_chars: 400
+        depends_on: [problems]
+        llm_profile: synthesis
+
+    fallback_sections:
+      - id: summary
+        role: summary
+        title: "Общая оценка"
+        goal: "Сводная картина состояния репозитория и ключевые метрики."
+      - id: problems
+        role: problems
+        title: "Проблемы"
+        goal: "Перечень выявленных дефектов со ссылками на код."
+      - id: recommendations
+        role: recommendations
+        title: "Рекомендации"
+        goal: "Конкретные шаги исправления с приоритетами."
+
+  # ─────────────────────────────────────────────────────────────
+  #  Описание программы по ГОСТ 19.402-78
+  #  (PROGRAM_DESCRIPTION.md + .docx)
+  # ─────────────────────────────────────────────────────────────
+  soft_descr:
+    output_file: "PROGRAM_DESCRIPTION.md"
+    title: "Описание программы"
+    style_prompt: "prompts/gost_style.txt"
+    plan_prompt: "prompts/plan_soft_descr.txt"
+    section_prompt: "prompts/section_generic.txt"
+    explore_task: "prompts/explore_task_soft_descr.txt"
+
+    max_sections: 15
+    min_sections: 7
+    allow_extra_roles: false
+    section_max_chars: 16000
+    retries: 2
+    language: "ru"
+
+    plan_profile: structured
+    default_section_profile: prose
+
+    # Правка 1.2: полный набор по ГОСТ — каждый раздел документа
+    # опирается на свой раздел свидетельств.
+    required_facts:
+      - interfaces          # § 5 Вызов и загрузка
+      - dataflow            # § 6, 7 Входные и выходные данные
+      - datafiles           # § 6, 7 организация данных
+      - environment         # § 4 Технические средства
+      - documentation       # § 1, 2, 4 — невыводимо из кода
+
+    required_roles:
+      - general_info
+      - functional_purpose
+      - algorithm
+      - methods
+      - structure
+      - external_links
+      - technical_means
+      - invocation
+      - input_data
+      - output_data
+
+    role_order:
+      - general_info
+      - functional_purpose
+      - algorithm
+      - methods
+      - structure
+      - external_links
+      - technical_means
+      - invocation
+      - input_data
+      - output_data
+
+    roles:
+      general_info:
+        description: "Обозначение, наименование, необходимое ПО, языки программирования"
+        # Правка 1.3: обозначение и наименование — из документации/реквизитов
+        needs: [documentation, modules, deps, interfaces]
+        min_chars: 300
+        tables: [documentation]
+      functional_purpose:
+        description: "Классы решаемых задач, назначение, функциональные ограничения"
+        # Назначение системы нельзя вывести из имён модулей
+        needs: [documentation, modules, subsystems]
+        min_chars: 400
+        depends_on: [general_info]
+      algorithm:
+        description: "Алгоритм программы: последовательность этапов преобразования данных"
+        needs: [subsystems, interfaces, dataflow]
+        min_chars: 500
+        depends_on: [functional_purpose]
+      methods:
+        description: "Используемые методы: наименования и суть применяемых подходов"
+        needs: [modules, subsystems]
+        min_chars: 200
+        depends_on: [functional_purpose]
+      structure:
+        description: "Состав программы: подсистемы, их функции и связи между ними"
+        needs: [subsystems, modules]
+        min_chars: 500
+        tables: [subsystems, modules]
+        depends_on: [algorithm, methods]
+      external_links:
+        description: "Связи программы с другими программами и внешними службами"
+        needs: [environment, interfaces, documentation]
+        min_chars: 300
+        tables: [external_links]
+        depends_on: [structure]
+      technical_means:
+        description: "Типы ЭВМ и устройств для работы программы"
+        # Правка 1.3: ядра CPU, память, ОС, МРД есть ТОЛЬКО в документации.
+        # Из кода эти требования невыводимы в принципе.
+        needs: [documentation, environment]
+        min_chars: 200
+        tables: [environment, doc_requirements]
+        depends_on: [structure]
+      invocation:
+        description: "Способ вызова программы, входные точки, команды запуска"
+        # Развёртывание (Docker, systemd, порты) описано в документации
+        needs: [documentation, interfaces]
+        min_chars: 300
+        tables: [entry_points, cli_arguments]
+        depends_on: [technical_means]
+      input_data:
+        description: "Характер, организация, формат и кодирование входных данных"
+        needs: [dataflow, datafiles]
+        min_chars: 400
+        tables: [data_files, inputs, encodings]
+        depends_on: [invocation]
+      output_data:
+        description: "Характер, организация, формат и кодирование выходных данных"
+        needs: [dataflow, datafiles]
+        min_chars: 400
+        tables: [outputs, data_formats]
+        depends_on: [input_data]
+
+    fallback_sections:
+      - id: general_info
+        role: general_info
+        title: "Общие сведения"
+        goal: "Обозначение и наименование программы, необходимое ПО, языки программирования."
+      - id: functional_purpose
+        role: functional_purpose
+        title: "Функциональное назначение"
+        goal: "Классы решаемых задач, назначение программы, ограничения на применение."
+      - id: algorithm
+        role: algorithm
+        title: "Алгоритм программы"
+        goal: "Последовательность этапов обработки данных от входа до выхода."
+      - id: methods
+        role: methods
+        title: "Используемые методы"
+        goal: "Наименования и суть методов, применяемых в программе."
+      - id: structure
+        role: structure
+        title: "Структура программы"
+        goal: "Функции составных частей и связи между ними."
+      - id: external_links
+        role: external_links
+        title: "Связи с другими программами"
+        goal: "Внешние службы и программы, характер взаимодействия."
+      - id: technical_means
+        role: technical_means
+        title: "Используемые технические средства"
+        goal: "Типы вычислительных машин и устройств."
+      - id: invocation
+        role: invocation
+        title: "Вызов и загрузка"
+        goal: "Способ вызова, команды запуска, входные точки."
+      - id: input_data
+        role: input_data
+        title: "Входные данные"
+        goal: "Характер, организация, формат и кодирование входных данных."
+      - id: output_data
+        role: output_data
+        title: "Выходные данные"
+        goal: "Характер, организация, формат и кодирование выходных данных."
+
+    document_outline:
+      - number: "1"
+        title: "Общие сведения"
+        role: general_info
+        heading_level: 2
+      - number: "2"
+        title: "Функциональное назначение"
+        role: functional_purpose
+        heading_level: 2
+      - number: "3"
+        title: "Описание логической структуры"
+        heading_level: 2
+        children:
+          - number: "3.1"
+            title: "Алгоритм программы"
+            role: algorithm
+            heading_level: 3
+          - number: "3.2"
+            title: "Используемые методы"
+            role: methods
+            heading_level: 3
+          - number: "3.3"
+            title: "Структура программы"
+            role: structure
+            heading_level: 3
+          - number: "3.4"
+            title: "Связи с другими программами"
+            role: external_links
+            heading_level: 3
+      - number: "4"
+        title: "Используемые технические средства"
+        role: technical_means
+        heading_level: 2
+      - number: "5"
+        title: "Вызов и загрузка"
+        role: invocation
+        heading_level: 2
+      - number: "6"
+        title: "Входные данные"
+        role: input_data
+        heading_level: 2
+      - number: "7"
+        title: "Выходные данные"
+        role: output_data
+        heading_level: 2
+      - number: "A"
+        title: "Состав подсистем и соответствие исходным текстам"
+        role: null
+        heading_level: 2
+        is_appendix: true
+        tables: [subsystems]
+        children: []

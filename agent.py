@@ -1,0 +1,734 @@
+"""
+agent.py — Explorer (этап 2 + правки уровней 0 и 1).
+
+Единственная задача: исследовать репозиторий инструментами и завершиться
+сигналом {"action": "finish"}. Прозу не генерирует, файлы не пишет,
+о документах и диаграммах ничего не знает.
+
+Результат: ExplorationResult со статусом и ДОСЬЕ, собранным детерминированно
+из наблюдений инструментов.
+
+ПРАВКИ УРОВНЯ 0 — подключение объявленных в config.yaml ручек:
+  0.1 max_observation_chars ограничивает наблюдение В ИСТОРИИ АГЕНТА.
+      Досье получает полный вывод инструмента вместе с @@JSON@@-хвостом:
+      builder.add вызывается до усечения. Это ключевой инвариант.
+  0.2 tool_stats заполняется на каждом фактическом вызове инструмента:
+      calls, chars (произведено), ctx_chars (попало в контекст), errors.
+  0.3 Сводка исследования печатается на ВСЕХ выходах из run(), включая
+      успешный finish — раньше она была только при исчерпании лимита шагов.
+  0.4 dedupe_calls, allow_deferred_queue, verbose_steps,
+      warn_large_read_threshold читаются из конфигурации и действуют.
+
+ПРАВКИ УРОВНЯ 1 — качество свидетельств:
+  1.2 Пригодность отделена от полноты. usable отвечает «есть ли данные»,
+      missing_facts — «каких обязательных разделов нет». Пустой раздел
+      означает «не собиралось», а не «проверено — нет».
+      Добор: если агент сказал finish, но обязательные разделы пусты,
+      цикл НЕ завершается — недостающие инструменты ставятся в очередь.
+      Число доборов ограничено, чтобы не крутиться вечно.
+  1.3 read_docs регистрируется как инструмент; проектная документация
+      становится источником фактов о требованиях.
+  Предскан: analyze_python детерминирован, решение модели для него не нужно.
+      Обход AST выполняется до цикла и освобождает 19–22 шага из 35.
+
+СВЕДЕНИЕ РАЗЪЕЗДОВ:
+  Б2 Отдельное множество prescanned_calls для сигнатур предскана.
+     Сообщение дедупликации для них: «факты уже в досье; читай код узким
+     диапазоном» — вместо ложного «используй результат из истории».
+  Н1 usable учитывает модули из предскана: досье с 22 модулями, но без
+     вызовов инструментов, больше не признаётся непригодным.
+  Н2 Добор excerpts по инвентарю: при пустом разделе excerpts ставятся
+     чтения тел крупнейших модулей по номерам строк из предскана.
+  Н6 Строка перекоса контекста в _print_stats печатается без markup=False
+     и без тегов внутри строки — теги [yellow] больше не выводятся буквально.
+  Защита от зацикливания read_docs: после первого вызова (успешного или
+     пустого) повторные вызовы блокируются жёстким сообщением. Модель Qwen 9B
+     интерпретирует задачу «найди документацию» как «найди для каждого модуля»
+     и тратит 20+ шагов на бесполезные поиски. Блокировка устраняет причину,
+     а не симптом.
+"""
+from __future__ import annotations
+
+import asyncio
+import json
+import re
+from dataclasses import dataclass, field
+from datetime import datetime
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Set
+
+from jinja2 import Template
+from rich.console import Console
+
+from dossier import Dossier, DossierBuilder, SECTION_LABELS, SECTION_TOOLS
+from llm import LLMClient, StopReason
+from tools import Tool, split_observation
+
+console = Console()
+
+# Разделы досье, обязательные по умолчанию. Продукт может задать свой перечень.
+DEFAULT_REQUIRED_FACTS = ("interfaces", "dataflow", "datafiles", "environment")
+
+# Соответствие раздела досье инструменту, который его наполняет.
+# "modules" и "excerpts" обрабатываются особо: modules — предсканом,
+# excerpts — чтением тел по инвентарю (Н2).
+SECTION_TOOL_MAP = {
+    "tree": ("list_dir", {"path": "."}),
+    "deps": ("detect_dependencies", {"path": "."}),
+    "interfaces": ("inspect_interfaces", {"path": "."}),
+    "dataflow": ("inspect_data_io", {"path": "."}),
+    "environment": ("inspect_environment", {"path": "."}),
+    "datafiles": ("inspect_data_files", {"path": "."}),
+    "documentation": ("read_docs", {"path": "."}),
+}
+
+DEFAULT_MAX_OBSERVATION_CHARS = 4000
+DEFAULT_WARN_LARGE_READ = 200
+CONTEXT_SKEW_SHARE = 0.4          # доля одного инструмента в контексте
+MAX_COMPLETION_ROUNDS = 2         # сколько раз принудительно добирать пробелы
+EXCERPT_DOBOR_MODULES = 3         # сколько модулей читать при доборе excerpts
+EXCERPT_DOBOR_LINES = 120         # размер диапазона чтения тела
+MAX_TRUNCATED_RETRIES = 2         # сколько раз разрешить повтор усечённого вызова
+
+
+def load_prompt(path: str) -> str:
+    return Path(path).read_text(encoding="utf-8").strip()
+
+
+class ExploreStatus:
+    FINISHED = "finished"          # агент сам сказал finish
+    STEP_LIMIT = "step_limit"      # исчерпан лимит шагов (досье пригодно)
+    INTERRUPTED = "interrupted"    # отмена пользователем
+    FAILED = "failed"              # транспорт/парсинг исчерпаны
+
+
+@dataclass
+class ExplorationResult:
+    status: str
+    dossier: Dossier
+    steps: int = 0
+    detail: str = ""
+    observations: List[Dict[str, Any]] = field(default_factory=list)
+    required_facts: List[str] = field(default_factory=list)
+    missing_facts: List[str] = field(default_factory=list)
+    completion_rounds: int = 0
+    prescanned: int = 0
+
+    @property
+    def usable(self) -> bool:
+        """
+        Н1: есть ли данные вообще. Учитывает и вызовы инструментов,
+        и модули из предскана. Полнота проверяется отдельно через complete.
+        """
+        if self.status not in (ExploreStatus.FINISHED, ExploreStatus.STEP_LIMIT):
+            return False
+        return self.dossier.tool_calls > 0 or bool(self.dossier.modules)
+
+    @property
+    def complete(self) -> bool:
+        """Правка 1.2: все обязательные для продукта разделы наполнены."""
+        return self.usable and not self.missing_facts
+
+    def completeness_note(self) -> str:
+        if not self.missing_facts:
+            return ""
+        parts = [f"{SECTION_LABELS.get(k, k)} ({SECTION_TOOLS.get(k, '?')})"
+                 for k in self.missing_facts]
+        return ("не собирались: " + "; ".join(parts)
+                + ". Утверждения об отсутствии по этим разделам недостоверны.")
+
+
+class Explorer:
+    def __init__(self, config: Dict[str, Any], llm: LLMClient,
+                 tools: List[Tool], repo_path: str = ".",
+                 stop_event: Optional[asyncio.Event] = None):
+        acfg = config.get("agent", {}) or {}
+        self.max_steps = int(acfg.get("max_steps", 25))
+        self.max_parse_failures = int(acfg.get("max_parse_failures", 3))
+        self.max_degenerations = int(acfg.get("max_degenerations", 2))
+        self.obs_preview_chars = int(acfg.get("obs_preview_chars", 200))
+
+        # ── правка 0.1: лимит наблюдения в истории агента ────
+        self.max_observation_chars = int(acfg.get(
+            "max_observation_chars", DEFAULT_MAX_OBSERVATION_CHARS))
+
+        # ── правка 0.4: ранее объявленные, но не читавшиеся ручки ──
+        self.dedupe_calls = bool(acfg.get("dedupe_calls", True))
+        self.allow_deferred_queue = bool(acfg.get("allow_deferred_queue", True))
+        self.verbose_steps = bool(acfg.get("verbose_steps", False))
+        self.warn_large_read_threshold = int(acfg.get(
+            "warn_large_read_threshold", DEFAULT_WARN_LARGE_READ))
+
+        # ── правка 1.2: добор пробелов и предскан ────────────
+        self.prescan_ast = bool(acfg.get("prescan_ast", True))
+        self.force_completion = bool(acfg.get("force_completion", True))
+        self.max_completion_rounds = int(acfg.get(
+            "max_completion_rounds", MAX_COMPLETION_ROUNDS))
+        self.inventory_chars = int(acfg.get("inventory_chars", 2000))
+
+        self.llm = llm
+        self.stop_event = stop_event
+        self.repo_path = Path(repo_path).resolve()
+        self.tools = {t.name: t for t in tools}
+        for t in tools:
+            t.set_repo_path(self.repo_path)
+
+        prompt_path = config["paths"].get("explore_system_prompt",
+                                          "prompts/explore_system.txt")
+        self._system_template = load_prompt(prompt_path)
+
+        log_path = config.get("paths", {}).get("explore_log", "var/explorer.log")
+        self.log_file = Path(log_path)
+        self.log_file.parent.mkdir(parents=True, exist_ok=True)
+        self.log_file.write_text(f"=== Explorer {datetime.now()} ===\n", encoding="utf-8")
+
+        self.history: List[Dict] = []
+        # правка 0.2: calls — вызовы, chars — произведено, ctx_chars — в контексте
+        self.tool_stats: Dict[str, Dict[str, int]] = {}
+        self.previous_calls: Set[str] = set()
+        self.pending_calls: List[Dict] = []
+        self.truncated_calls: Set[str] = set()   # сигнатуры усечённых наблюдений
+        # Б2: сигнатуры предсканированных модулей — отдельное множество
+        self.prescanned_calls: Set[str] = set()
+        self.forced_sections: Set[str] = set()   # что уже добирали принудительно
+        # Упрямая модель: счётчик повторов усечённых вызовов
+        self._truncated_retry_count: Dict[str, int] = {}
+        # Защита от зацикливания read_docs: флаг «документация уже искалась»
+        self._read_docs_done: bool = False
+
+    # ── служебное ────────────────────────────────────────────
+
+    def _log(self, msg: str) -> None:
+        with open(self.log_file, "a", encoding="utf-8") as f:
+            f.write(f"[{datetime.now().strftime('%H:%M:%S')}] {msg}\n")
+
+    def _cancelled(self) -> bool:
+        return self.stop_event is not None and self.stop_event.is_set()
+
+    def system_prompt(self) -> str:
+        desc = "\n".join(f"- {t.name}: {t.description}" for t in self.tools.values())
+        return Template(self._system_template).render(tools_description=desc)
+
+    def _truncate_for_history(self, human: str, name: str) -> str:
+        """
+        Правка 0.1: ограничение наблюдения, попадающего в историю агента.
+        Применяется ТОЛЬКО к копии для LLM. Досье и observations полные.
+        Формулировка смягчена: не провоцирует модель на «дочитывание».
+        """
+        limit = self.max_observation_chars
+        if limit <= 0 or len(human) <= limit:
+            return human
+        dropped = len(human) - limit
+        return (human[:limit] +
+                f"\n\n[…вывод сокращён для истории. Полные факты уже сохранены в досье "
+                f"и будут использованы при генерации. Если нужны конкретные строки кода — "
+                f"используй {name} с диапазонами. Иначе — переходи к следующему файлу.]")
+
+    def _warn_large_read(self, name: str, args: Dict[str, Any]) -> None:
+        """Правка 0.4: предупреждение о большом чтении ДО выполнения, в строках."""
+        if name != "read_file_range":
+            return
+        try:
+            start = int(args.get("start_line", 1))
+            end = int(args.get("end_line", start))
+        except (TypeError, ValueError):
+            return
+        span = end - start + 1
+        if span > self.warn_large_read_threshold:
+            path = args.get("path", "?")
+            console.print(
+                f"⚠ read_file_range: {span} строк ({path}) — это добавит много "
+                f"контекста. Порог {self.warn_large_read_threshold} строк; "
+                f"читай конкретные функции.", style="yellow", markup=False)
+            self._log(f"LARGE READ {path} {span} строк")
+
+    def _print_stats(self, dossier: Optional[Dossier] = None,
+                     required: Optional[List[str]] = None) -> None:
+        """
+        Правки 0.2–0.3: сводка на всех выходах из run().
+        Правка 1.2: полнота оценивается по разделам ДОСЬЕ, а не по факту вызова
+        инструмента — вызов мог вернуть пустой результат.
+        Н6: строка перекоса без тегов разметки внутри текста.
+        """
+        console.print("\n[bold]📊 Статистика исследования:[/bold]")
+        if not self.tool_stats:
+            console.print("  [dim]инструменты не вызывались[/dim]")
+        else:
+            total_chars = total_ctx = 0
+            rows = sorted(self.tool_stats.items(),
+                          key=lambda kv: -kv[1].get("ctx_chars", 0))
+            for name, st in rows:
+                calls = st.get("calls", 0)
+                chars = st.get("chars", 0)
+                ctx = st.get("ctx_chars", 0)
+                errors = st.get("errors", 0)
+                total_chars += chars
+                total_ctx += ctx
+                marks = []
+                if errors:
+                    marks.append(f"⚠ ошибок: {errors}")
+                if chars > ctx:
+                    marks.append(f"усечено {chars - ctx} симв.")
+                mark = ("  " + " ".join(marks)) if marks else ""
+                console.print(f"  {name:24s} {calls:3d} выз., "
+                              f"{chars:7d} симв. → {ctx:7d} в контексте{mark}",
+                              markup=False)
+            console.print(f"  [dim]{'итого':24s} {total_chars:7d} симв. → "
+                          f"{total_ctx:7d} в контексте "
+                          f"(~{total_ctx // 3} ток.)[/dim]")
+
+            # Н6: перекос контекста — без тегов внутри строки
+            if total_ctx > 0:
+                top_name, top_st = rows[0]
+                share = top_st.get("ctx_chars", 0) / total_ctx
+                if share > CONTEXT_SKEW_SHARE and len(rows) > 1:
+                    console.print(
+                        f"  ⚠ {top_name} занимает {share:.0%} контекста "
+                        f"({top_st.get('ctx_chars', 0)} из {total_ctx} симв.). "
+                        f"Читай конкретные функции, а не целые файлы.",
+                        style="yellow", markup=False)
+                    self._log(f"CONTEXT SKEW: {top_name} {share:.0%}")
+
+        # Полнота по разделам досье (правка 1.2)
+        if dossier is not None and required:
+            gaps = dossier.missing(required)
+            filled = [k for k in required if k not in gaps]
+            if filled:
+                console.print("[green]  ✅ Наполнены разделы: "
+                              + ", ".join(SECTION_LABELS.get(k, k) for k in filled)
+                              + "[/green]")
+            if gaps:
+                console.print("[yellow]  ⚠ Не собраны обязательные разделы:[/yellow]")
+                for k in gaps:
+                    console.print(f"    • {SECTION_LABELS.get(k, k)} — "
+                                  f"инструмент {SECTION_TOOLS.get(k, '?')}",
+                                  markup=False)
+                console.print("[yellow]    По этим разделам утверждать об отсутствии "
+                              "чего-либо НЕЛЬЗЯ: данных нет, а не «проверено — нет»."
+                              "[/yellow]")
+                self._log(f"MISSING FACTS: {', '.join(gaps)}")
+
+    @staticmethod
+    def _extract_json_objects(text: str) -> List[Dict]:
+        """Сканер фигурных скобок с учётом строк и экранирования."""
+        objs, depth, start = [], 0, -1
+        in_str = esc = False
+        for i, ch in enumerate(text):
+            if in_str:
+                if esc:
+                    esc = False
+                elif ch == "\\":
+                    esc = True
+                elif ch == '"':
+                    in_str = False
+                continue
+            if ch == '"':
+                in_str = True
+            elif ch == "{":
+                if depth == 0:
+                    start = i
+                depth += 1
+            elif ch == "}" and depth > 0:
+                depth -= 1
+                if depth == 0 and start >= 0:
+                    try:
+                        o = json.loads(text[start:i + 1])
+                        if isinstance(o, dict):
+                            objs.append(o)
+                    except json.JSONDecodeError:
+                        pass
+                    start = -1
+        return objs
+
+    def _parse(self, response: str) -> Dict:
+        text = response.strip()
+        if not text:
+            return {}
+        fenced = re.match(r"^```(?:json)?\s*(.*?)\s*```$", text, re.DOTALL)
+        if fenced:
+            text = fenced.group(1).strip()
+        blocks = self._extract_json_objects(text)
+        if not blocks:
+            return {}
+        first = blocks[0]
+        if "action" not in first:
+            return {}
+        extra = [b for b in blocks[1:] if "action" in b]
+        if extra:
+            # правка 0.4: очередь отложенных вызовов управляется конфигом
+            if self.allow_deferred_queue:
+                self.pending_calls.extend(extra)
+            else:
+                names = ", ".join(str(b.get("action")) for b in extra)
+                console.print(f"⚠ очередь отложена выключена — отброшены вызовы: "
+                              f"{names}", style="yellow", markup=False)
+                self._log(f"DEFERRED DROPPED: {names}")
+        return first
+
+    # ── правка 1.2: добор недостающих разделов ───────────────
+
+    def _queue_missing(self, dossier: Dossier, required: List[str]) -> List[str]:
+        """
+        Ставит в очередь инструменты для пустых обязательных разделов.
+        Возвращает перечень разделов, которые действительно поставлены.
+        Повторно один и тот же раздел не добираем — иначе цикл не сойдётся.
+
+        Н2: excerpts добираются чтением тел крупнейших модулей по номерам
+        строк из предскана. Это детерминированно и осмысленно.
+        """
+        queued: List[str] = []
+        for kind in dossier.missing(required):
+            if kind in self.forced_sections:
+                continue
+
+            # Н2: особый добор для excerpts — чтение тел по инвентарю
+            if kind == "excerpts":
+                added = self._queue_excerpt_reads(dossier)
+                if added:
+                    self.forced_sections.add(kind)
+                    queued.append(kind)
+                continue
+
+            entry = SECTION_TOOL_MAP.get(kind)
+            if not entry:
+                continue
+            tool_name, args = entry
+            if tool_name not in self.tools or args is None:
+                continue
+            self.forced_sections.add(kind)
+            self.pending_calls.append({"action": tool_name, "args": dict(args)})
+            queued.append(kind)
+        return queued
+
+    def _queue_excerpt_reads(self, dossier: Dossier) -> bool:
+        """
+        Н2: ставит в очередь read_file_range для тел крупнейших модулей.
+        Диапазоны берутся из номеров строк классов и функций предскана.
+        Возвращает True, если хотя бы одно чтение поставлено.
+        """
+        if "read_file_range" not in self.tools:
+            return False
+        mods = sorted(dossier.modules.values(), key=lambda m: -m.loc)
+        added = False
+        for m in mods[:EXCERPT_DOBOR_MODULES]:
+            # Определяем диапазон: от первого класса/функции до конца или +N строк
+            first_line = None
+            for c in m.classes:
+                if c.line and (first_line is None or c.line < first_line):
+                    first_line = c.line
+            for f in m.functions:
+                if f.line and (first_line is None or f.line < first_line):
+                    first_line = f.line
+            if first_line is None:
+                first_line = 1
+            end_line = min(first_line + EXCERPT_DOBOR_LINES - 1, m.loc)
+            args = {"path": m.path, "start_line": first_line, "end_line": end_line}
+            sig = "read_file_range:" + json.dumps(args, sort_keys=True, ensure_ascii=False)
+            if sig not in self.previous_calls:
+                self.pending_calls.append({"action": "read_file_range", "args": args})
+                added = True
+        return added
+
+    def _completion_message(self, queued: List[str]) -> str:
+        labels = ", ".join(SECTION_LABELS.get(k, k) for k in queued)
+        return ("Исследование нельзя завершить: не собраны обязательные разделы — "
+                f"{labels}. Их инструменты поставлены в очередь и будут выполнены. "
+                "После них продолжай читать код и документацию либо заверши работу "
+                'сигналом {"action":"finish"}.' )
+
+    # ── основной цикл ────────────────────────────────────────
+
+    async def run(self, task: str,
+                  required_facts: Optional[List[str]] = None) -> ExplorationResult:
+        """
+        required_facts — обязательные разделы досье для продукта
+        (profiles.required_facts). Умолчание — interfaces/dataflow/datafiles/environment.
+        """
+        required = list(dict.fromkeys(required_facts or DEFAULT_REQUIRED_FACTS))
+        builder = DossierBuilder(repo_path=str(self.repo_path))
+        self.previous_calls.clear()
+        self.pending_calls.clear()
+        self.tool_stats.clear()
+        self.truncated_calls.clear()
+        self._truncated_retry_count.clear()
+        self.prescanned_calls.clear()
+        self.forced_sections.clear()
+        self._read_docs_done = False
+        observations: List[Dict[str, Any]] = []
+        parse_failures = degenerations = 0
+        completion_rounds = 0
+        prescanned = 0
+        self._log(f"TASK: {task[:400]}")
+        self._log(f"REQUIRED FACTS: {', '.join(required)}")
+
+        # ── Детерминированный предскан AST (освобождает шаги агента) ──
+        inventory = ""
+        if self.prescan_ast:
+            try:
+                report = builder.prescan_python(str(self.repo_path))
+                prescanned = int(report.get("scanned", 0))
+                for sig in report.get("signatures", []):
+                    self.previous_calls.add(sig)
+                    # Б2: отдельное множество для корректного сообщения дедупликации
+                    self.prescanned_calls.add(sig)
+                failed = report.get("failed", [])
+                console.print(f"[dim]🔎 Предскан AST: модулей {prescanned}"
+                              + (f", не разобрано {len(failed)}" if failed else "")
+                              + " — шаги агента на analyze_python не тратятся[/dim]")
+                self._log(f"PRESCAN: {prescanned} модулей, failed={failed}")
+                inventory = builder.inventory_summary(self.inventory_chars)
+            except Exception as e:
+                console.print(f"[yellow]⚠ Предскан AST не выполнен: "
+                              f"{type(e).__name__}: {e}[/yellow]")
+                self._log(f"PRESCAN FAILED: {type(e).__name__}: {e}")
+
+        first_message = task if not inventory else f"{inventory}\n\n{task}"
+        self.history = [{"role": "user", "content": first_message}]
+
+        def finish_result(status: str, step: int, detail: str) -> ExplorationResult:
+            dossier = builder.build()
+            gaps = dossier.missing(required)
+            self._print_stats(dossier, required)
+            return ExplorationResult(status, dossier, step, detail, observations,
+                                     required_facts=required, missing_facts=gaps,
+                                     completion_rounds=completion_rounds,
+                                     prescanned=prescanned)
+
+        for step in range(1, self.max_steps + 1):
+            if self._cancelled():
+                return finish_result(ExploreStatus.INTERRUPTED, step, "stop_event")
+
+            console.print(f"\n[bold cyan]─── Шаг {step} ───[/bold cyan]")
+            if self.verbose_steps:       # правка 0.4
+                ctx_chars = sum(len(str(m.get("content", ""))) for m in self.history)
+                console.print(f"[dim]   (контекст: ~{ctx_chars // 3} ток., "
+                              f"шагов: {step}/{self.max_steps})[/dim]")
+
+            if self.pending_calls:
+                action = self.pending_calls.pop(0)
+                raw = json.dumps(action, ensure_ascii=False)
+                console.print("⚡ отложенный вызов", style="magenta")
+            else:
+                res = await self.llm.complete(
+                    [{"role": "system", "content": self.system_prompt()}, *self.history],
+                    kind="tool_call")
+                raw = res.text
+                self._log(f"LLM stop={res.stop_reason.value} chars={res.chars} "
+                          f"detail={res.detail}")
+
+                if res.stop_reason == StopReason.ERROR:
+                    console.print(f"Транспорт: {res.detail}", style="red")
+                    return finish_result(ExploreStatus.FAILED, step, res.detail)
+                if res.stop_reason == StopReason.INTERRUPTED:
+                    return finish_result(ExploreStatus.INTERRUPTED, step, "interrupted")
+                if res.stop_reason == StopReason.DEGENERATED:
+                    degenerations += 1
+                    console.print(f"⚠ дегенерация управляющего вывода "
+                                  f"({degenerations}/{self.max_degenerations})",
+                                  style="yellow")
+                    if degenerations > self.max_degenerations:
+                        return finish_result(ExploreStatus.FAILED, step,
+                                             "degeneration limit")
+                    self.history.append({"role": "user", "content":
+                        "Твой вывод зациклился. Ответь ОДНИМ коротким JSON-вызовом "
+                        'инструмента или {"action":"finish"}.'})
+                    continue
+                if res.stop_reason == StopReason.EMPTY:
+                    self.history.append({"role": "user", "content":
+                        'Пустой ответ. Ответь одним JSON: {"action": ..., "args": {...}} '
+                        'или {"action":"finish"}.'})
+                    continue
+
+                action = self._parse(raw)
+
+            # ── finish с проверкой полноты (правка 1.2) ──────
+            if action.get("action") == "finish":
+                snapshot = builder.build()
+                gaps = snapshot.missing(required)
+                if (gaps and self.force_completion
+                        and completion_rounds < self.max_completion_rounds):
+                    queued = self._queue_missing(snapshot, required)
+                    if queued:
+                        completion_rounds += 1
+                        labels = ", ".join(SECTION_LABELS.get(k, k) for k in queued)
+                        console.print(f"[yellow]↻ Завершение отложено: не собраны "
+                                      f"{labels}. Добор {completion_rounds}/"
+                                      f"{self.max_completion_rounds}[/yellow]")
+                        self._log(f"COMPLETION ROUND {completion_rounds}: {queued}")
+                        self.history.append({"role": "assistant", "content": raw})
+                        self.history.append({"role": "user",
+                                             "content": self._completion_message(queued)})
+                        continue
+
+                dossier = builder.build()
+                gaps = dossier.missing(required)
+                if gaps:
+                    console.print(f"\n[yellow]⚠ Исследование завершено с пробелами: "
+                                  f"{dossier.summary()}[/yellow]")
+                else:
+                    console.print(f"\n[green]✅ Исследование завершено: "
+                                  f"{dossier.summary()}[/green]")
+                self._log(f"FINISH: {dossier.stats()}")
+                return finish_result(ExploreStatus.FINISHED, step, "")
+
+            # ── вызов инструмента ────────────────────────────
+            if action.get("action"):
+                parse_failures = 0
+                name = action["action"]
+                args = action.get("args") or {}
+                sig = name + ":" + json.dumps(args, sort_keys=True, ensure_ascii=False)
+                executed = False
+
+                # ── Защита от зацикливания read_docs ─────────
+                # Модель Qwen 9B интерпретирует «найди документацию» как
+                # «найди для каждого модуля отдельно» и вызывает read_docs
+                # 20+ раз с разными паттернами. После первого вызова
+                # (успешного или пустого) дальнейшие поиски бесполезны.
+                if name == "read_docs" and self._read_docs_done:
+                    obs = ("❌ СИСТЕМНЫЙ БЛОК: read_docs уже вызывался. "
+                           "Документация либо найдена и сохранена в досье, "
+                           "либо её нет в репозитории. "
+                           "Повторные поиски с другими паттернами бесполезны и тратят шаги. "
+                           "Переходи к чтению кода (read_file_range) или вызывай finish.")
+                    console.print("❌ блок read_docs (повторный поиск)", style="red")
+                    self._log("READ_DOCS BLOCKED: повторный вызов после завершения поиска")
+
+                elif name not in self.tools:
+                    obs = (f"Инструмент '{name}' не существует. "
+                           f"Доступны: {', '.join(self.tools)} или finish.")
+                    console.print(f"⚠ неизвестный инструмент {name}", style="yellow")
+
+                elif self.dedupe_calls and sig in self.previous_calls:
+                    # Б2 + упрямая модель: три разных сообщения дедупликации
+                    if sig in self.prescanned_calls:
+                        obs = (f"{name} для этого файла уже выполнен предсканом AST. "
+                               f"Факты (классы, методы, функции с номерами строк) "
+                               f"уже в досье. Повторный вызов ничего не добавит. "
+                               f"Читай тело через read_file_range по указанным строкам.")
+                        console.print(f"⚠ дубль {name} (предскан)", style="yellow")
+
+                    elif sig in self.truncated_calls:
+                        # Упрямая модель: считаем повторы, на N-м — жёсткий блок
+                        self._truncated_retry_count[sig] = \
+                            self._truncated_retry_count.get(sig, 0) + 1
+                        retry = self._truncated_retry_count[sig]
+
+                        if retry >= MAX_TRUNCATED_RETRIES:
+                            obs = ("❌ СИСТЕМНЫЙ БЛОК: Ты повторно запрашиваешь усечённый "
+                                   "файл через read_file. Это запрещено и тратит шаги. "
+                                   "ПОЛНЫЙ текст уже сохранён в досье и пойдёт в документ. "
+                                   "Немедленно переходи к следующему файлу, используй "
+                                   "read_docs для документации или вызывай finish.")
+                            console.print(f"❌ блок {name} (повтор #{retry})", style="red")
+                        else:
+                            obs = ("⚠ Вывод усечён в истории, но ПОЛНЫЙ текст уже в досье. "
+                                   "НЕ вызывай read_file для этого файла повторно. "
+                                   "Если нужно тело конкретной функции — используй "
+                                   "read_file_range с номерами строк. "
+                                   "Иначе — читай следующий файл или используй read_docs.")
+                            console.print(f"⚠ дубль {name} (усечён, попытка {retry})",
+                                          style="yellow")
+                    else:
+                        obs = (f"{name} уже вызывался с этими аргументами — "
+                               f"используй результат из истории.")
+                        console.print(f"⚠ дубль {name}", style="yellow")
+
+                else:
+                    self.previous_calls.add(sig)
+                    self._warn_large_read(name, args)     # правка 0.4
+                    console.print(f"→ {name} {args}", style="yellow", markup=False)
+                    stats = self.tool_stats.setdefault(
+                        name, {"calls": 0, "chars": 0, "ctx_chars": 0, "errors": 0})
+                    executed = True
+                    try:
+                        obs = await self.tools[name].execute(**args)
+                    except TypeError as e:
+                        obs = f"Неверные аргументы {name}: {e}"
+                        stats["errors"] += 1
+                    except Exception as e:
+                        obs = f"Ошибка {name}: {type(e).__name__}: {e}"
+                        stats["errors"] += 1
+                    # ИНВАРИАНТ: досье получает ПОЛНЫЙ вывод с @@JSON@@-хвостом
+                    builder.add(name, args, obs)
+                    stats["calls"] += 1                   # правка 0.2
+
+                    # Отмечаем завершение поиска документации
+                    if name == "read_docs":
+                        self._read_docs_done = True
+                        found = "ПРОЕКТНАЯ ДОКУМЕНТАЦИЯ" in obs and "не найдена" not in obs
+                        self._log(f"READ_DOCS DONE: {'найдена' if found else 'не найдена'}")
+
+                human, _ = split_observation(obs)
+                console.print(human[:self.obs_preview_chars], style="dim", markup=False)
+                self._log(f"TOOL {name} {args} -> {human[:300]}")
+                observations.append({"step": step, "tool": name, "args": args,
+                                     "observation": human})
+
+                # правка 0.1: усечение только копии для истории
+                human_ctx = self._truncate_for_history(human, name)
+                if executed:
+                    stats = self.tool_stats[name]
+                    stats["chars"] += len(human)
+                    stats["ctx_chars"] += len(human_ctx)
+                    if len(human_ctx) < len(human):
+                        self.truncated_calls.add(sig)
+                        self._log(f"TRUNCATED {name}: {len(human)} → "
+                                  f"{len(human_ctx)} симв.")
+
+                self.history.append({"role": "assistant", "content": raw})
+                self.history.append({"role": "user",
+                                     "content": f"Результат {name}:\n{human_ctx}"})
+                continue
+
+            # ── ошибка парсинга ──────────────────────────────
+            parse_failures += 1
+            console.print(f"Не распознан ответ ({parse_failures}/{self.max_parse_failures})",
+                          style="red")
+            self._log(f"PARSE FAIL: {raw[:300]}")
+            if parse_failures >= self.max_parse_failures:
+                return finish_result(ExploreStatus.FAILED, step, "parse limit")
+            self.history.append({"role": "assistant", "content": raw})
+            self.history.append({"role": "user", "content":
+                'Нужен РОВНО ОДИН JSON: {"action":"имя","args":{...}} '
+                'или {"action":"finish"}. Без пояснений и без markdown-обёрток.'})
+
+        # ── Лимит шагов: последняя попытка добора ────────────
+        dossier = builder.build()
+        gaps = dossier.missing(required)
+        if (gaps and self.force_completion
+                and completion_rounds < self.max_completion_rounds):
+            queued = self._queue_missing(dossier, required)
+            if queued:
+                completion_rounds += 1
+                console.print(f"[yellow]↻ Лимит шагов, но не собраны обязательные "
+                              f"разделы — добор вне лимита: "
+                              f"{', '.join(SECTION_LABELS.get(k, k) for k in queued)}"
+                              f"[/yellow]")
+                self._log(f"COMPLETION AFTER LIMIT: {queued}")
+                while self.pending_calls and not self._cancelled():
+                    action = self.pending_calls.pop(0)
+                    name = action["action"]
+                    args = action.get("args") or {}
+                    if name not in self.tools:
+                        continue
+                    console.print(f"→ {name} {args} (добор)", style="yellow", markup=False)
+                    stats = self.tool_stats.setdefault(
+                        name, {"calls": 0, "chars": 0, "ctx_chars": 0, "errors": 0})
+                    try:
+                        obs = await self.tools[name].execute(**args)
+                    except Exception as e:
+                        obs = f"Ошибка {name}: {type(e).__name__}: {e}"
+                        stats["errors"] += 1
+                    builder.add(name, args, obs)
+                    stats["calls"] += 1
+                    human, _ = split_observation(obs)
+                    stats["chars"] += len(human)
+                    stats["ctx_chars"] += len(human)
+                    observations.append({"step": self.max_steps, "tool": name,
+                                         "args": args, "observation": human})
+                    self._log(f"FORCED {name} {args} -> {human[:200]}")
+
+        console.print(f"\n[yellow]⚠ Лимит шагов исчерпан. Досье: "
+                      f"{builder.dossier.summary()}[/yellow]")
+        self._log(f"STEP LIMIT: {builder.dossier.stats()}")
+        return finish_result(ExploreStatus.STEP_LIMIT, self.max_steps, "step limit")
