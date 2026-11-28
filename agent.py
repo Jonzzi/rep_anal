@@ -35,10 +35,13 @@ agent.py — Explorer (этап 2 + правки уровней 0 и 1).
   Б2 Отдельное множество prescanned_calls для сигнатур предскана.
      Сообщение дедупликации для них: «факты уже в досье; читай код узким
      диапазоном» — вместо ложного «используй результат из истории».
+     Без этого предскан сжигал шаги агента на отклонённые вызовы.
   Н1 usable учитывает модули из предскана: досье с 22 модулями, но без
      вызовов инструментов, больше не признаётся непригодным.
   Н2 Добор excerpts по инвентарю: при пустом разделе excerpts ставятся
      чтения тел крупнейших модулей по номерам строк из предскана.
+     review.required_facts содержит excerpts — без этого добор невозможен,
+     и ревью всегда помечался «досье неполно».
   Н6 Строка перекоса контекста в _print_stats печатается без markup=False
      и без тегов внутри строки — теги [yellow] больше не выводятся буквально.
   Защита от зацикливания read_docs: после первого вызова (успешного или
@@ -46,6 +49,9 @@ agent.py — Explorer (этап 2 + правки уровней 0 и 1).
      интерпретирует задачу «найди документацию» как «найди для каждого модуля»
      и тратит 20+ шагов на бесполезные поиски. Блокировка устраняет причину,
      а не симптом.
+  Объединение read_file/read_file_range: _warn_large_read и _queue_excerpt_reads
+     теперь используют имя "read_file" (единый инструмент), а не "read_file_range".
+     Проверка диапазона выполняется по наличию start_line/end_line в args.
 """
 from __future__ import annotations
 
@@ -225,8 +231,15 @@ class Explorer:
                 f"используй {name} с диапазонами. Иначе — переходи к следующему файлу.]")
 
     def _warn_large_read(self, name: str, args: Dict[str, Any]) -> None:
-        """Правка 0.4: предупреждение о большом чтении ДО выполнения, в строках."""
-        if name != "read_file_range":
+        """
+        Правка 0.4 + объединение read_file/read_file_range:
+        предупреждение о большом чтении ДО выполнения, в строках.
+        Проверяет наличие start_line/end_line в args (единый инструмент read_file).
+        """
+        if name != "read_file":
+            return
+        # Если нет параметров диапазона — это чтение всего файла, не проверяем
+        if "start_line" not in args and "end_line" not in args:
             return
         try:
             start = int(args.get("start_line", 1))
@@ -237,7 +250,7 @@ class Explorer:
         if span > self.warn_large_read_threshold:
             path = args.get("path", "?")
             console.print(
-                f"⚠ read_file_range: {span} строк ({path}) — это добавит много "
+                f"⚠ read_file: {span} строк ({path}) — это добавит много "
                 f"контекста. Порог {self.warn_large_read_threshold} строк; "
                 f"читай конкретные функции.", style="yellow", markup=False)
             self._log(f"LARGE READ {path} {span} строк")
@@ -402,11 +415,12 @@ class Explorer:
 
     def _queue_excerpt_reads(self, dossier: Dossier) -> bool:
         """
-        Н2: ставит в очередь read_file_range для тел крупнейших модулей.
+        Н2 + объединение read_file/read_file_range:
+        ставит в очередь read_file с параметрами диапазона для тел крупнейших модулей.
         Диапазоны берутся из номеров строк классов и функций предскана.
         Возвращает True, если хотя бы одно чтение поставлено.
         """
-        if "read_file_range" not in self.tools:
+        if "read_file" not in self.tools:
             return False
         mods = sorted(dossier.modules.values(), key=lambda m: -m.loc)
         added = False
@@ -423,9 +437,9 @@ class Explorer:
                 first_line = 1
             end_line = min(first_line + EXCERPT_DOBOR_LINES - 1, m.loc)
             args = {"path": m.path, "start_line": first_line, "end_line": end_line}
-            sig = "read_file_range:" + json.dumps(args, sort_keys=True, ensure_ascii=False)
+            sig = "read_file:" + json.dumps(args, sort_keys=True, ensure_ascii=False)
             if sig not in self.previous_calls:
-                self.pending_calls.append({"action": "read_file_range", "args": args})
+                self.pending_calls.append({"action": "read_file", "args": args})
                 added = True
         return added
 
@@ -589,7 +603,7 @@ class Explorer:
                            "Документация либо найдена и сохранена в досье, "
                            "либо её нет в репозитории. "
                            "Повторные поиски с другими паттернами бесполезны и тратят шаги. "
-                           "Переходи к чтению кода (read_file_range) или вызывай finish.")
+                           "Переходи к чтению кода (read_file) или вызывай finish.")
                     console.print("❌ блок read_docs (повторный поиск)", style="red")
                     self._log("READ_DOCS BLOCKED: повторный вызов после завершения поиска")
 
@@ -604,7 +618,7 @@ class Explorer:
                         obs = (f"{name} для этого файла уже выполнен предсканом AST. "
                                f"Факты (классы, методы, функции с номерами строк) "
                                f"уже в досье. Повторный вызов ничего не добавит. "
-                               f"Читай тело через read_file_range по указанным строкам.")
+                               f"Читай тело через read_file с start_line/end_line по указанным строкам.")
                         console.print(f"⚠ дубль {name} (предскан)", style="yellow")
 
                     elif sig in self.truncated_calls:
@@ -624,7 +638,7 @@ class Explorer:
                             obs = ("⚠ Вывод усечён в истории, но ПОЛНЫЙ текст уже в досье. "
                                    "НЕ вызывай read_file для этого файла повторно. "
                                    "Если нужно тело конкретной функции — используй "
-                                   "read_file_range с номерами строк. "
+                                   "read_file с start_line/end_line. "
                                    "Иначе — читай следующий файл или используй read_docs.")
                             console.print(f"⚠ дубль {name} (усечён, попытка {retry})",
                                           style="yellow")

@@ -31,11 +31,11 @@ WriteFileTool отсутствует: запись файлов — ответс
      служебные заметки (next.md), отладочные отчёты (server_report.json),
      файлы блокировок зависимостей. Иначе они вытесняют настоящие документы
      и настоящую конфигурацию из лимитов.
-  Защита от зацикливания read_docs: после первого вызова (успешного или
-     пустого) повторные вызовы возвращают короткое сообщение-блок вместо
-     повторного сканирования. Модель Qwen 9B интерпретирует задачу «найди
-     документацию» как «найди для каждого модуля отдельно» и тратит 20+ шагов
-     на бесполезные поиски. Блокировка устраняет причину, а не симптом.
+  Объединение read_file и read_file_range: агент (LLM) путал два инструмента,
+     вызывая read_file с параметрами start_line/end_line и получая TypeError.
+     Теперь единый инструмент read_file принимает опциональные параметры
+     диапазона. Если они указаны — читается диапазон с нумерацией строк;
+     если нет — файл целиком с обрезкой. Это устраняет 18+ ошибок на прогон.
 
 Предупреждение о большом чтении выполняется в agent.py (_warn_large_read)
 до вызова инструмента — здесь его нет намеренно.
@@ -199,14 +199,46 @@ class ListDirTool(Tool):
 
 
 class ReadFileTool(Tool):
+    """
+    Единый инструмент чтения файлов. Объединяет прежние read_file и read_file_range.
+
+    - Без start_line/end_line: читает файл целиком (обрезается при большом размере).
+    - С start_line и/или end_line: читает диапазон строк с нумерацией.
+
+    Это устраняет путаницу у LLM, которая вызывала read_file с параметрами
+    диапазона и получала TypeError, тратя 18+ шагов на прогон.
+    """
     name = "read_file"
-    description = "Читает файл целиком (обрезается при большом размере). Args: path (str)"
+    description = ("Читает файл целиком или диапазон строк с нумерацией. "
+                   "Args: path (str), start_line (int, optional), end_line (int, optional). "
+                   "Без start_line/end_line читает весь файл (обрезается при >8000 симв.). "
+                   "С ними — читает указанный диапазон строк.")
     MAX_CHARS = 8000
 
-    async def execute(self, path: str) -> str:
+    async def execute(self, path: str,
+                      start_line: Optional[int] = None,
+                      end_line: Optional[int] = None) -> str:
         p = self._resolve(path)
         if not p.is_file():
             return f"❌ Файл не найден: {path}"
+
+        # ── Режим диапазона (прежний read_file_range) ────────
+        if start_line is not None or end_line is not None:
+            lines = self._read(p).splitlines()
+            total = len(lines)
+            s = max(1, int(start_line or 1))
+            e = min(total, int(end_line or total))
+            if s > e:
+                return f"❌ Неверный диапазон: {s} > {e}"
+            body = "\n".join(f"{i + s:>4}: {ln}"
+                             for i, ln in enumerate(lines[s - 1:e]))
+            header = f"📄 {self._rel(p)} (строки {s}-{e} из {total})"
+            return attach_data(f"{header}\n{body}",
+                               {"kind": "read_file", "path": self._rel(p),
+                                "start": s, "end": e, "total": total,
+                                "content": body})
+
+        # ── Режим полного файла (прежний read_file) ──────────
         content = self._read(p)
         shown = content[:self.MAX_CHARS]
         note = (f"\n\n... [обрезано, всего {len(content)} символов]"
@@ -214,29 +246,6 @@ class ReadFileTool(Tool):
         return attach_data(shown + note,
                            {"kind": "read_file", "path": self._rel(p),
                             "lines": len(content.splitlines()), "content": shown})
-
-
-class ReadFileRangeTool(Tool):
-    name = "read_file_range"
-    description = ("Читает диапазон строк с нумерацией. "
-                   "Args: path (str), start_line (int), end_line (int)")
-
-    async def execute(self, path: str, start_line: int = 1, end_line: int = 200) -> str:
-        p = self._resolve(path)
-        if not p.is_file():
-            return f"❌ Файл не найден: {path}"
-        lines = self._read(p).splitlines()
-        total = len(lines)
-        start = max(1, int(start_line))
-        end = min(total, int(end_line))
-        if start > end:
-            return f"❌ Неверный диапазон: {start} > {end}"
-        body = "\n".join(f"{i + start:>4}: {ln}"
-                         for i, ln in enumerate(lines[start - 1:end]))
-        header = f"📄 {self._rel(p)} (строки {start}-{end} из {total})"
-        return attach_data(f"{header}\n{body}",
-                           {"kind": "read_file_range", "path": self._rel(p),
-                            "start": start, "end": end, "total": total, "content": body})
 
 
 class GrepTool(Tool):
@@ -1581,7 +1590,7 @@ class InspectDataFilesTool(Tool):
 
 
 ALL_TOOLS = (
-    ListDirTool, ReadFileTool, ReadFileRangeTool, GrepTool,
+    ListDirTool, ReadFileTool, GrepTool,
     AnalyzePythonTool, DetectDependenciesTool,
     InspectInterfacesTool, InspectDataIOTool, InspectEnvironmentTool,
     InspectDataFilesTool, ReadDocsTool,
@@ -1601,4 +1610,4 @@ def build_tools(config: Optional[Dict[str, Any]] = None) -> List[Tool]:
         t.set_mask_keys(mask_keys)
         tools.append(t)
     return tools
-            
+           

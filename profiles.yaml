@@ -155,7 +155,7 @@ products:
         needs: [excerpts, modules]
         min_chars: 600
         citations: true
-        # llm_profile: analysis   ← включить после замера P4
+        llm_profile: analysis   # ← включить после замера P4
       recommendations:
         description: "Приоритизированные действия по устранению проблем"
         needs: [modules]

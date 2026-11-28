@@ -1196,9 +1196,13 @@ class DossierBuilder:
             path = data["path"]
             d.files_seen.add(path)
             if kind == "read_file":
-                start, end = 1, data.get("lines", 0)
-            else:
-                start, end = data["start"], data["end"]
+                if "start" in data and "end" in data:
+                    # это был диапазон (старый read_file_range)
+                    start, end = data["start"], data["end"]
+                else:
+                     # это был весь файл (старый read_file)
+                     start, end = 1, data.get("lines", 0)
+
             text = data.get("content", "")[:self.max_excerpt_chars]
             d.excerpts = [e for e in d.excerpts
                           if not (e.path == path and e.start == start and e.end == end)]
