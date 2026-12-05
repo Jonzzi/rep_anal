@@ -88,8 +88,8 @@ def _functional_name(modules: List[str], dossier: Dossier) -> str:
     docs = [dossier.modules[m].doc for m in modules if m in dossier.modules]
     words: List[str] = []
     for doc in docs:
-        first = re.split(r"[.—\n]", doc.strip())[0]
-        first = re.sub(r"^[^\s]+\.py\s*[—-]\s*", "", first)
+        first = re.sub(r"^[^\s]+\.py\s*[—-]\s*", "", doc.strip())
+        first = re.split(r"[.—\n(]", first)[0]
         for w in re.findall(r"[А-Яа-яЁё]{4,}", first):
             low = w.lower()
             if low not in words:
@@ -134,10 +134,11 @@ class SubsystemMapper:
 
         prompt = self._prompt(dossier)
         last = ""
+        feedback = ""
         for attempt in range(1, self.max_attempts + 1):
             # P2: явный вид вызова — отличается от kind="plan" планировщика
             res = await self.llm.complete(
-                [{"role": "user", "content": prompt}], kind="subsystems")
+                [{"role": "user", "content": prompt + feedback}], kind="subsystems")
             self._log(f"attempt {attempt}: stop={res.stop_reason.value} "
                       f"chars={res.chars} detail={res.detail}")
             if res.stop_reason != StopReason.DONE:
@@ -159,13 +160,22 @@ class SubsystemMapper:
                 return self._mark(candidate, "llm", "; ".join(notes))
 
             last = "; ".join(notes)
+
+            feedback = ("\n\nПРЕДЫДУЩАЯ КАРТА ОТКЛОНЕНА: " + last +
+                        ". Верни исправленный JSON целиком. Сверь состав со списком: "
+                        "КАЖДЫЙ модуль должен быть назначен ровно одной подсистеме, без пропусков.")
+
             console.print(f"[yellow]⚠ Карта отклонена: {last} "
                           f"({attempt}/{self.max_attempts})[/yellow]")
             self._log(f"rejected: {last} | raw={res.text[:400]}")
 
         reason = self._reason(last or "попытки исчерпаны", fallback)
-        console.print(f"[yellow]⚠ Резервная группировка "
-                      f"({len(fallback.subsystems)} блоков). {reason}[/yellow]")
+
+        console.print(f"[yellow]⚠ Резервная группировка: {len(fallback.subsystems)} блоков, "
+                      f"покрытие {len(fallback.coverage())}/{len(dossier.modules)} модулей. "
+                      f"LLM-карта отклонена: {last or 'попытки исчерпаны'}. "
+                      f"Основание резерва: {fallback.detail}[/yellow]")
+
         return self._mark(fallback, "fallback", reason)
 
     # ── запрос к модели ──────────────────────────────────────
@@ -384,7 +394,8 @@ class SubsystemMapper:
     @staticmethod
     def _reason(reason: str, fallback: SubsystemMap) -> str:
         """Причина обращения к резерву и основание группировки — обе важны."""
-        return f"{reason}; {fallback.detail}" if fallback.detail else reason
+        return (f"карта модели отклонена ({reason}); резерв: {fallback.detail}"
+                if fallback.detail else reason)
 
     @staticmethod
     def _mark(m: SubsystemMap, source: str, detail: str) -> SubsystemMap:

@@ -51,6 +51,10 @@ class SectionBuilder:
         self.retries = int(config.get("builder", {}).get("retries", 2))
         self.digest_max_chars = int(config.get("builder", {}).get(
             "digest_max_chars", 1200))
+        self.orientation_chars = int(config.get("builder", {}).get(
+            "orientation_chars", 900))
+        self.chunks_per_file = int(config.get("builder", {}).get(
+            "chunks_per_file", 2))
         self.section_max_chars = 6000
 
         # Правка 3: параметры ступени degen_retry из конфига
@@ -187,7 +191,7 @@ class SectionBuilder:
         focus_files = self._extract_focus_files(spec.goal)
         context = dossier.for_section(
             needs, max_chars=self.section_max_chars,
-            focus_files=focus_files, orientation_chars=900, chunks_per_file=2)
+            focus_files=focus_files, orientation_chars=self.orientation_chars, chunks_per_file=self.chunks_per_file)
         digest = self._problems_digest(done_bodies, spec.role)
         style = self._load_prompt(profile.style_prompt)
         section_tpl = self._load_prompt(profile.section_prompt)

@@ -68,7 +68,7 @@ SECTION_TOOLS = {
     "tree": "list_dir",
     "modules": "analyze_python",
     "deps": "detect_dependencies",
-    "excerpts": "read_file / read_file_range",
+    "excerpts": "read_file",
     "search": "grep",
     "interfaces": "inspect_interfaces",
     "dataflow": "inspect_data_io",
@@ -1192,16 +1192,13 @@ class DossierBuilder:
             for m in data["manifests"]:
                 d.deps[m["file"]] = m["deps"]
 
-        elif kind in ("read_file", "read_file_range"):
+        elif kind == "read_file":
             path = data["path"]
             d.files_seen.add(path)
-            if kind == "read_file":
-                if "start" in data and "end" in data:
-                    # это был диапазон (старый read_file_range)
-                    start, end = data["start"], data["end"]
-                else:
-                     # это был весь файл (старый read_file)
-                     start, end = 1, data.get("lines", 0)
+            if "start" in data and "end" in data:
+                start, end = data["start"], data["end"]   # диапазон строк
+            else:
+                start, end = 1, data.get("lines", 0)      # файл целиком
 
             text = data.get("content", "")[:self.max_excerpt_chars]
             d.excerpts = [e for e in d.excerpts
@@ -1325,14 +1322,25 @@ class DossierBuilder:
                 "analyze_python по этим файлам НЕ нужно):")
         lines, used = [head], len(head)
         for m in mods:
-            ln = f"- {m.path}: {m.loc} строк, {m.composition()}"
+            cand = [(c.methods_count, c.line, f"class {c.name}")
+                    for c in m.classes if c.line]
+            anchor = ""
+            if cand:
+                _, ln_no, nm = max(cand)
+                anchor = f"; {nm} @L{ln_no}"
+            elif m.functions and m.functions[0].line:
+                anchor = f"; def {m.functions[0].name} @L{m.functions[0].line}"
+            ln = f"- {m.path}: {m.loc} строк, {m.composition()}{anchor}"
+
             if used + len(ln) > max_chars:
                 lines.append("- … и ещё модулей (полные факты в досье)")
                 break
             lines.append(ln)
             used += len(ln)
-        lines.append("Дальше читай конкретные участки кода (read_file_range) "
+
+        lines.append("Дальше читай конкретные участки кода (read_file с start_line/end_line) "
                      "и проектную документацию (read_docs).")
+                     
         return "\n".join(lines)
 
     def build(self) -> Dossier:
