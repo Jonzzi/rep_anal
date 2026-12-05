@@ -6,7 +6,7 @@
 # n_ctx: 245760
 
 llm:
-  api_url: "http://192.168.1.105:1337/v1"
+  api_url: "http://127.0.0.1:1337/v1"
   model: "mradermacher/Qwen3_5-9B-Coder_IQ4_XS"
   api_key: "sk-no-key"            # для локальной службы не проверяется
   stream: true
@@ -17,7 +17,7 @@ llm:
   retry_backoff_s: 1.5
   temperature: 0.2                # базовая; профили переопределяют
   repeat_penalty: 1.1             # мягкий; frequency/presence НЕ задавать
-  n_ctx: 180000                   # из llm_probe.py → /props → n_ctx
+  n_ctx: 77300                    # из llm_probe.py → /props → n_ctx
   reserve_tokens: 512             # запас под системные токены
   profiles_enabled: true          # false или --no-llm-profiles отключает
   profiles_verbose: false         # true — печатать профиль каждого вызова

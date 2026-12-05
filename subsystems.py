@@ -36,7 +36,8 @@ console = Console()
 
 CYRILLIC_RX = re.compile(r"[А-Яа-яЁё]")
 IDENTIFIER_RX = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
-FILE_NAME_RX = re.compile(r"[\w\-]+\.[A-Za-z0-9]{1,6}")
+# FILE_NAME_RX = re.compile(r"[\w\-]+\.[A-Za-z0-9]{1,6}")
+FILE_NAME_RX = re.compile(r"[\w\-]+\.[A-Za-z][A-Za-z0-9]{0,5}")
 
 MIN_SUBSYSTEMS = 2
 MAX_SUBSYSTEMS = 12
