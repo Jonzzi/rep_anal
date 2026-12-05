@@ -21,7 +21,7 @@ WriteFileTool отсутствует: запись файлов — ответс
       Опциональный ТОЧНЫЙ перечень маскировки задаётся set_mask_keys().
 
 СВЕДЕНИЕ РАЗЪЕЗДОВ:
-  Б1 Исключения применяются ПО ОТНОСИТЕЛЬНОМУ ПУТИ, а не по базовому имени.
+  Б1 Исключения применяются ПО ОТНОСИТЕЛЬНОМУ ПУТУ, а не по базовому имени.
      EXCLUDE_PATHS пуст по умолчанию и заполняется только через
      register_exclude_path() из main.py после создания собственных выводов.
      Корневой README.md внешнего репозитория остаётся видимым.
@@ -37,8 +37,18 @@ WriteFileTool отсутствует: запись файлов — ответс
      диапазона. Если они указаны — читается диапазон с нумерацией строк;
      если нет — файл целиком с обрезкой. Это устраняет 18+ ошибок на прогон.
 
-Предупреждение о большом чтении выполняется в agent.py (_warn_large_read)
-до вызова инструмента — здесь его нет намеренно.
+ЭШЕЛОН 1 — детерминированные экстракторы (чинит битые факты, которые модель
+исправить не может):
+  - REQUIREMENT_PATTERNS: короткие keyword-regex без окон [^.。\n]*,
+    которые рвали версии (22.04) и имена файлов (config.yaml). Границы
+    предложения определяются отдельно в _requirements().
+  - Категории memory/disk приоритетны: «50 МБ для зависимостей» больше
+    не попадает в «Оперативная память».
+  - Markdown-акценты (**/* /`) и маркеры списков чистятся из текста требований.
+  - Сетевой детектор исключает regex-методы (.sub/.match/.search/.compile)
+    и настройки (Timeout/Limits) из сетевых обращений.
+  - Захват целей I/O фильтрует мусор: имена переменных, пунктуацию,
+    пустые цели.
 """
 from __future__ import annotations
 
@@ -80,11 +90,9 @@ ARTIFACT_FILES = {"server_report.json", "package-lock.json", "poetry.lock",
 DATACLASS_DECORATORS = ("dataclass", "dataclasses.dataclass")
 ENUM_BASE_NAMES = ("Enum", "IntEnum", "StrEnum", "Flag", "IntFlag")
 
-
 def attach_data(text: str, data: Dict[str, Any]) -> str:
     """Прикрепляет структурированные данные к тексту наблюдения."""
     return text + JSON_MARKER + json.dumps(data, ensure_ascii=False)
-
 
 def split_observation(obs: str) -> tuple[str, Optional[Dict]]:
     """Разделяет наблюдение на текст и данные."""
@@ -96,10 +104,8 @@ def split_observation(obs: str) -> tuple[str, Optional[Dict]]:
             return text, None
     return obs, None
 
-
 def _norm(path: Any) -> str:
     return str(path).replace("\\", "/").strip().lstrip("./")
-
 
 def register_exclude_path(rel_path: str) -> None:
     """
@@ -111,7 +117,6 @@ def register_exclude_path(rel_path: str) -> None:
     p = _norm(rel_path)
     if p and "/" in p:
         EXCLUDE_PATHS.add(p)
-
 
 def is_excluded(p: Path) -> bool:
     """
@@ -129,11 +134,9 @@ def is_excluded(p: Path) -> bool:
         return True
     return any(norm.endswith("/" + ex) for ex in EXCLUDE_PATHS)
 
-
 def is_artifact(p: Path) -> bool:
     """Б4: отладочные отчёты и файлы блокировок."""
     return p.name in ARTIFACT_FILES
-
 
 class Tool:
     name = "tool"
@@ -173,9 +176,7 @@ class Tool:
     async def execute(self, **kwargs) -> str:
         raise NotImplementedError
 
-
 # ── навигация ────────────────────────────────────────────────
-
 
 class ListDirTool(Tool):
     name = "list_dir"
@@ -197,7 +198,6 @@ class ListDirTool(Tool):
         return attach_data(f"Содержимое {rel}:\n" + "\n".join(lines),
                            {"kind": "list_dir", "path": rel, "entries": entries})
 
-
 class ReadFileTool(Tool):
     """
     Единый инструмент чтения файлов. Объединяет прежние read_file и read_file_range.
@@ -210,7 +210,7 @@ class ReadFileTool(Tool):
     """
     name = "read_file"
     description = ("Читает файл целиком или диапазон строк с нумерацией. "
-                   "Args: path (str), start_line (int, optional), end_line (int, optional). "
+                   "Args: path (str), start_line (int, optional), end_line ( int, optional). "
                    "Без start_line/end_line читает весь файл (обрезается при >8000 симв.). "
                    "С ними — читает указанный диапазон строк.")
     MAX_CHARS = 8000
@@ -247,7 +247,6 @@ class ReadFileTool(Tool):
                            {"kind": "read_file", "path": self._rel(p),
                             "lines": len(content.splitlines()), "content": shown})
 
-
 class GrepTool(Tool):
     name = "grep"
     description = "Поиск regex в Python-файлах. Args: pattern (str), path (str, default '.')"
@@ -281,9 +280,7 @@ class GrepTool(Tool):
         return attach_data("Найдено:" + "\n".join(out),
                            {"kind": "grep", "pattern": pattern, "hits": hits})
 
-
 # ── анализ кода ──────────────────────────────────────────────
-
 
 def _ast_name(node) -> str:
     if isinstance(node, ast.Name):
@@ -296,7 +293,6 @@ def _ast_name(node) -> str:
         return _ast_name(node.func)
     return "?"
 
-
 def _ast_args(node) -> str:
     out = []
     for a in node.args.args:
@@ -306,7 +302,6 @@ def _ast_args(node) -> str:
     if node.args.kwarg:
         out.append("**" + node.args.kwarg.arg)
     return ", ".join(out)
-
 
 def analyze_source(src: str, rel: str) -> Dict[str, Any]:
     """
@@ -385,7 +380,6 @@ def analyze_source(src: str, rel: str) -> Dict[str, Any]:
         "methods_total": sum(c["methods_count"] for c in classes),
     }
 
-
 class AnalyzePythonTool(Tool):
     name = "analyze_python"
     description = ("AST-структура Python-файла: классы с методами, функции уровня "
@@ -461,9 +455,7 @@ class AnalyzePythonTool(Tool):
             lines.append(f"  ... и ещё {len(items) - self.MAX_ITEMS}")
         return "\n".join(lines)
 
-
 # ── зависимости ──────────────────────────────────────────────
-
 
 class DetectDependenciesTool(Tool):
     name = "detect_dependencies"
@@ -551,21 +543,17 @@ class DetectDependenciesTool(Tool):
                     deps.append(pkg.strip() + ver.strip().strip('"\''))
         return deps
 
-
 # ── общие помощники разбора AST ──────────────────────────────
-
 
 DATA_SUFFIXES = {".yaml", ".yml", ".json", ".toml", ".ini", ".cfg", ".csv",
                  ".tsv", ".xml", ".md", ".txt", ".rst", ".env", ".conf", ".properties"}
 SKIP_FILE_SUFFIXES = {".pyc", ".pyo", ".so", ".dll", ".exe", ".bin", ".png",
                       ".jpg", ".jpeg", ".gif", ".pdf", ".zip", ".gz", ".whl"}
 
-
 def _walk_calls(tree: ast.AST):
     for node in ast.walk(tree):
         if isinstance(node, ast.Call):
             yield node
-
 
 def _call_name(node: ast.Call) -> str:
     f = node.func
@@ -582,12 +570,10 @@ def _call_name(node: ast.Call) -> str:
         return ".".join(reversed(parts))
     return ""
 
-
 def _const_str(node: Optional[ast.AST]) -> Optional[str]:
     if isinstance(node, ast.Constant) and isinstance(node.value, str):
         return node.value
     return None
-
 
 def _kwarg(node: ast.Call, name: str) -> Optional[ast.AST]:
     for kw in node.keywords:
@@ -595,9 +581,7 @@ def _kwarg(node: ast.Call, name: str) -> Optional[ast.AST]:
             return kw.value
     return None
 
-
 # ── этап 10: интерфейсы, данные, среда ───────────────────────
-
 
 class InspectInterfacesTool(Tool):
     name = "inspect_interfaces"
@@ -748,7 +732,6 @@ class InspectInterfacesTool(Tool):
                             "value": [parts[1][:200]]})
         return out
 
-
 class InspectDataIOTool(Tool):
     name = "inspect_data_io"
     description = ("Входные и выходные данные: форматы, кодировки, пути, "
@@ -793,36 +776,42 @@ class InspectDataIOTool(Tool):
                 if mode is None:
                     mode = _const_str(_kwarg(call, "mode"))
                 if mode:
-                    is_write = any(m in mode for m in ("w", "a", "x", "+"))
-                    is_read = not is_write
+                    is_write = any(m in mode for m in "waxWAX+")
                 else:
                     is_write = short in self.WRITE_FUNCS
-                    is_read = short in self.READ_FUNCS
-                rec = {"path": rel, "line": call.lineno, "call": fname,
-                       "target": target, "encoding": enc, "format": fmt,
-                       "mode": mode}
+
+                # ── Эшелон 1, правка 5: фильтр мусорных целей ────────────
+                if target is not None and not _meaningful_io_target(target):
+                    target = None
+                if target is None and (not fmt or short not in
+                        self.READ_FUNCS + self.WRITE_FUNCS):
+                    continue
+
+                entry = {"path": rel, "line": call.lineno, "call": fname,
+                         "target": (target or "")[:160],
+                         "encoding": (enc or "")[:32],
+                         "format": (fmt or "")[:16]}
                 if is_write:
-                    writes.append(rec)
-                elif is_read:
-                    reads.append(rec)
-        if not (reads or writes or data_files):
-            return attach_data("⚠️ Операции с данными не обнаружены",
-                               {"kind": "dataflow", "reads": [], "writes": [],
-                                "encodings": {}, "formats": {}, "data_files": []})
+                    writes.append(entry)
+                else:
+                    reads.append(entry)
         out = ["ВХОДНЫЕ И ВЫХОДНЫЕ ДАННЫЕ:"]
         if data_files:
             out.append(f"Файлы данных в репозитории ({len(data_files)}):")
-            out += [f"  • {p}" for p in data_files[:30]]
-            if len(data_files) > 30:
-                out.append(f"  … и ещё {len(data_files) - 30}")
+            for p in data_files[:40]:
+                out.append(f"  • {p}")
+            if len(data_files) > 40:
+                out.append(f"  … и ещё {len(data_files) - 40}")
         if formats:
-            out.append("\nФорматы (число обращений):")
-            out += [f"  • {k}: {v}" for k, v in sorted(formats.items(), key=lambda x: -x[1])]
+            out.append("\nФорматы в коде:")
+            for k, v in sorted(formats.items(), key=lambda x: -x[1])[:12]:
+                out.append(f"  • {k} ({v})")
         if encodings:
             out.append("\nКодировки:")
-            out += [f"  • {k}: {v}" for k, v in sorted(encodings.items(), key=lambda x: -x[1])]
+            for k, v in sorted(encodings.items(), key=lambda x: -x[1])[:8]:
+                out.append(f"  • {k} ({v})")
         if reads:
-            out.append(f"\nЧтение ({len(reads)}):")
+            out.append(f"\nОперации чтения ({len(reads)}):")
             for r in reads[:20]:
                 tgt = f" → {r['target']}" if r["target"] else ""
                 enc = f" [{r['encoding']}]" if r["encoding"] else ""
@@ -830,7 +819,7 @@ class InspectDataIOTool(Tool):
             if len(reads) > 20:
                 out.append(f"  … и ещё {len(reads) - 20}")
         if writes:
-            out.append(f"\nЗапись ({len(writes)}):")
+            out.append(f"\nОперации записи ({len(writes)}):")
             for w in writes[:20]:
                 tgt = f" → {w['target']}" if w["target"] else ""
                 enc = f" [{w['encoding']}]" if w["encoding"] else ""
@@ -903,7 +892,6 @@ class InspectDataIOTool(Tool):
                 return mapping[suffix]
         return None
 
-
 class InspectEnvironmentTool(Tool):
     name = "inspect_environment"
     description = ("Требования к среде исполнения и внешние взаимодействия: "
@@ -950,8 +938,12 @@ class InspectEnvironmentTool(Tool):
             for call in _walk_calls(tree):
                 fname = _call_name(call)
                 low = fname.lower()
-                if any(k in low for k in ("httpx", "requests", "urlopen", "aiohttp",
-                                          "socket.", "websocket")):
+                # ── Эшелон 1, правка 4: сетевой детектор ─────────────────
+                # Якоримся на начало dotted-имени (httpx.*/requests.*/...),
+                # чтобы не ловить HTTPX_BOILERPLATE_RX.sub и подобное.
+                # Regex-методы и настройки (Timeout/Limits) исключаются.
+                net_kind = _classify_net(fname)
+                if net_kind == "call":
                     url = _const_str(call.args[0]) if call.args else None
                     if url is None:
                         url = _const_str(_kwarg(call, "url"))
@@ -1003,9 +995,7 @@ class InspectEnvironmentTool(Tool):
             "containers": containers, "network": network, "processes": processes,
             "env_vars": env_vars})
 
-
 # ── правка 1.3: проектная документация как источник фактов ───
-
 
 DOC_PATTERNS = ("*.md", "*.markdown", "*.rst", "*.txt")
 DOC_PRIORITY_NAMES = ("readme", "описание", "руководство", "применени",
@@ -1016,38 +1006,84 @@ DOC_MAX_CHARS_PER_FILE = 6000
 DOC_MAX_FILES = 25
 DOC_MAX_REQUIREMENTS = 60
 
-# Извлечение утверждений о требованиях: то, что невыводимо из кода в принципе.
+# ── Эшелон 1: хелперы для чистых требований ──────────────────
+#
+# Ключевые слова категорий — без окон [^.。\n]*, которые рвали версии
+# (Ubuntu 22.04), имена файлов (config.yaml) и URL на любые точки.
+# Категоризация идёт по целой строке/буллету; границы предложения
+# определяются отдельно в _requirements() умной регуляркой
+# (точка+пробел/конец строки, а не любая точка).
 REQUIREMENT_PATTERNS = (
     ("cpu", re.compile(
-        r"[^.。\n]*\b(\d+\s*(?:ядер|ядра|core|cores|vCPU|CPU|поток(?:ов|а)?)|"
-        r"AVX[-\s]?\d*|процессор\w*)[^.。\n]*", re.IGNORECASE)),
+        r"\b(\d+\s*(?:ядер|ядра|core|cores|vCPU|CPU|поток(?:ов|а)?)|"
+        r"AVX[-\s]?\d*|процессор\w*)", re.IGNORECASE)),
     ("memory", re.compile(
-        r"[^.。\n]*\b(\d+\s*(?:ГБ|GB|GiB|МБ|MB|TB|ТБ)|RAM|ОЗУ|оперативн\w+ памят\w+)"
-        r"[^.。\n]*", re.IGNORECASE)),
+        r"\b(\d+\s*(?:ГБ|GB|GiB|TB|ТБ)|RAM|ОЗУ|оперативн\w+ памят\w+)",
+        re.IGNORECASE)),
     ("disk", re.compile(
-        r"[^.。\n]*\b(диск\w*|SSD|NVMe|HDD|\d+\s*(?:ГБ|GB|ТБ|TB)\s*"
-        r"(?:дисков\w*|места|storage))[^.。\n]*", re.IGNORECASE)),
+        r"\b(диск\w*|SSD|NVMe|HDD|\d+\s*(?:МБ|MB|ГБ|GB|ТБ|TB)\s*"
+        r"(?:дисков\w*|места|storage)|рабоч\w+ каталог\w*)",
+        re.IGNORECASE)),
     ("os", re.compile(
-        r"[^.。\n]*\b(Astra\s*Linux[^\n,;]{0,40}|Ubuntu\s*[\d.]*|Debian\s*[\d.]*|"
-        r"RHEL\s*[\d.]*|CentOS\s*[\d.]*|Alt\s*Linux[^\n,;]{0,20}|"
-        r"Windows\s*(?:Server)?\s*[\d.]*|МСВС|RedOS|РЕД\s*ОС)[^.。\n]*", re.IGNORECASE)),
+        r"\b(Astra\s*Linux|Ubuntu\s*[\d.]*|Debian\s*[\d.]*|"
+        r"RHEL\s*[\d.]*|CentOS\s*[\d.]*|Alt\s*Linux|"
+        r"Windows\s*(?:Server)?\s*[\d.]*|МСВС|RedOS|РЕД\s*ОС|macOS)",
+        re.IGNORECASE)),
     ("security", re.compile(
-        r"[^.。\n]*(мандатн\w+ разграничен\w+|МРД|PARSEC|SELinux|AppArmor|"
-        r"мандатн\w+ доступ\w*|pdp-exec|уровн\w+ конфиденциальност\w*)[^.。\n]*",
+        r"(мандатн\w+ разграничен\w+|МРД|PARSEC|SELinux|AppArmor|"
+        r"мандатн\w+ доступ\w*|pdp-exec|уровн\w+ конфиденциальност\w*)",
         re.IGNORECASE)),
     ("container", re.compile(
-        r"[^.。\n]*\b(Docker|Podman|containerd|Kubernetes|k8s|контейнер\w*)[^.。\n]*",
+        r"\b(Docker|Podman|containerd|Kubernetes|k8s|контейнер\w*)",
         re.IGNORECASE)),
     ("network", re.compile(
-        r"[^.。\n]*(порт\w*\s*[:№]?\s*\d{2,5}|\b\d{2,5}\s*(?:/tcp|/udp)|"
-        r"localhost:\d+|https?://[^\s)]+)[^.。\n]*", re.IGNORECASE)),
-    ("python", re.compile(
-        r"[^.。\n]*\bPython\s*3[.\d]*[^.。\n]*", re.IGNORECASE)),
+        r"(порт\w*\s*[:№]?\s*\d{2,5}|\b\d{2,5}\s*(?:/tcp|/udp)|"
+        r"localhost:\d+|https?://[^\s)]+)", re.IGNORECASE)),
+    ("python", re.compile(r"\bPython\s*3[.\d]*", re.IGNORECASE)),
     ("integration", re.compile(
-        r"[^.。\n]*\b(Apache\s*NiFi|NiFi|Kafka|RabbitMQ|Redis|PostgreSQL|"
-        r"ClickHouse|MinIO|S3|REST\s*API|gRPC|task_id)[^.。\n]*", re.IGNORECASE)),
+        r"\b(Apache\s*NiFi|NiFi|Kafka|RabbitMQ|Redis|PostgreSQL|"
+        r"ClickHouse|MinIO|S3|REST\s*API|gRPC|task_id)",
+        re.IGNORECASE)),
 )
+# Одно предложение — одна лучшая категория. disk приоритетнее memory,
+# чтобы «~50 МБ для зависимостей» не попадало в «Оперативная память».
+REQUIREMENT_PRIORITY = ("cpu", "disk", "memory", "os", "security",
+                        "container", "network", "python", "integration")
 
+# ── Эшелон 1: сетевой детектор ───────────────────────────────
+#
+# Regex-методы (.sub/.match/.search/.compile/...) и настройки
+# (Timeout/Limits) — не сетевые обращения, хотя в их dotted-имени
+# встречается httpx. Возвращает "call" | "settings" | None.
+_REGEX_METHODS = {"sub", "subn", "match", "search", "fullmatch",
+                  "findall", "finditer", "split", "compile", "escape"}
+_NET_CLIENT = re.compile(r"^(?:httpx|requests|aiohttp|urllib3|httpcore)\.", re.I)
+_NET_SETTINGS = {"timeout", "limits", "proxy", "transport", "auth"}
+
+def _classify_net(dotted: str) -> Optional[str]:
+    if not _NET_CLIENT.match(dotted or ""):
+        return None
+    tail = dotted.rsplit(".", 1)[-1]
+    if tail in _REGEX_METHODS:
+        return None
+    return "settings" if tail.lower() in _NET_SETTINGS else "call"
+
+# ── Эшелон 1: фильтр мусорных целей I/O ─────────────────────
+#
+# Отбрасываем: пустые, чисто пунктуационные, голые имена переменных
+# («path», «self.profile_resolver»), строки без структурных признаков.
+_IO_JUNK = re.compile(r"^[\W_]+$")
+_IO_BARE_VAR = re.compile(r"^(?:self|cls)\.|^[a-z_][a-z0-9_]*$")
+
+def _meaningful_io_target(t: str) -> bool:
+    t = (t or "").strip()
+    if not t or _IO_JUNK.match(t) or _IO_BARE_VAR.match(t):
+        return False
+    # Есть разделитель пути, расширение или известный формат
+    if re.search(r"[./\\]", t):
+        return True
+    return t.upper() in {"JSON", "YAML", "XML", "CSV", "TSV", "TOML",
+                         "MD", "DOCX", "TXT", "RST", "INI", "CFG"}
 
 class ReadDocsTool(Tool):
     name = "read_docs"
@@ -1244,8 +1280,44 @@ class ReadDocsTool(Tool):
                 break
         return " ".join(buf)
 
+    # ── Эшелон 1, правки 1–3: чистые требования ──────────────
+    #
+    # Порядок:
+    #   1. Пропуск блоков кода и таблиц.
+    #   2. Чистка markdown-акцентов (**/* /`), маркеров списков и
+    #      внешних вертикальных черт таблицы.
+    #   3. Разбиение строки на предложения по РЕАЛЬНОЙ границе:
+    #      «точка/!/? + пробел или конец строки». Точки в версиях
+    #      (22.04) и именах файлов (config.yaml) НЕ режут.
+    #   4. Для каждого предложения — одна лучшая категория по
+    #      REQUIREMENT_PRIORITY (disk выигрывает у memory).
+    #   5. Фильтр длины 8–240 символов и дедупликация.
+
+    _REQ_BOLD = re.compile(r"\*{1,3}|`+")
+    _REQ_LIST = re.compile(r"^\s*(?:[-*•+]|\d+[.)])\s+")
+    _REQ_SENT_SPLIT = re.compile(r"(?<=[.!?])\s+|(?<=\s)\n")
+    _REQ_MIN_LEN = 8
+    _REQ_MAX_LEN = 240
+
+    @classmethod
+    def _clean_req_text(cls, s: str) -> str:
+        s = cls._REQ_BOLD.sub("", s)
+        s = cls._REQ_LIST.sub("", s)
+        s = s.strip("| \t")
+        return re.sub(r"\s+", " ", s).strip()
+
     @staticmethod
-    def _requirements(lines: List[str], rel: str) -> List[Dict[str, Any]]:
+    def _req_category(sentence: str) -> Optional[str]:
+        hits = {cat for cat, rx in REQUIREMENT_PATTERNS if rx.search(sentence)}
+        if not hits:
+            return None
+        for cat in REQUIREMENT_PRIORITY:
+            if cat in hits:
+                return cat
+        return None
+
+    @classmethod
+    def _requirements(cls, lines: List[str], rel: str) -> List[Dict[str, Any]]:
         out: List[Dict[str, Any]] = []
         seen: Set[str] = set()
         in_fence = False
@@ -1254,24 +1326,26 @@ class ReadDocsTool(Tool):
             if s.startswith("```") or s.startswith("~~~"):
                 in_fence = not in_fence
                 continue
-            if in_fence or not s:
+            if in_fence or not s or s.startswith("#") or s.startswith("|"):
                 continue
-            for cat, rx in REQUIREMENT_PATTERNS:
-                for m in rx.finditer(s):
-                    text = m.group(0).strip(" \t-*•|:#")
-                    if len(text) < 8 or len(text) > 240:
-                        continue
-                    key = f"{cat}:{text.lower()}"
-                    if key in seen:
-                        continue
-                    seen.add(key)
-                    out.append({"category": cat, "path": rel, "line": i,
-                                "text": text})
+            cleaned = cls._clean_req_text(s)
+            if not cleaned:
+                continue
+            for sent in cls._REQ_SENT_SPLIT.split(cleaned):
+                sent = sent.strip(" \t-*•|:#")
+                if len(sent) < cls._REQ_MIN_LEN or len(sent) > cls._REQ_MAX_LEN:
+                    continue
+                cat = cls._req_category(sent)
+                if not cat:
+                    continue
+                key = f"{cat}:{sent.lower()}"
+                if key in seen:
+                    continue
+                seen.add(key)
+                out.append({"category": cat, "path": rel, "line": i, "text": sent})
         return out
 
-
 # ── этап 10a: структура файлов данных ────────────────────────
-
 
 DATA_FILE_PATTERNS = ("*.yaml", "*.yml", "*.json", "*.toml", "*.ini", "*.cfg",
                       "*.conf", "*.properties", ".env", ".env.*", "*.env")
@@ -1280,7 +1354,6 @@ MAX_ROWS_PER_FILE = 400
 ROWS_SHOWN = 40
 SCALAR_LIST_LIMIT = 8
 VALUE_STR_LIMIT = 120
-
 
 def _type_name(value: Any) -> str:
     if value is None:
@@ -1298,7 +1371,6 @@ def _type_name(value: Any) -> str:
     if isinstance(value, dict):
         return "раздел"
     return type(value).__name__
-
 
 def _scalar_list(values: List[Any]) -> Optional[str]:
     """
@@ -1319,7 +1391,6 @@ def _scalar_list(values: List[Any]) -> Optional[str]:
         else:
             parts.append(str(v))
     return "[" + ", ".join(parts) + "]"
-
 
 def _format_value(value: Any) -> str:
     """Правка 1.4: значение показывается как есть, без маскировки по имени."""
@@ -1342,7 +1413,6 @@ def _format_value(value: Any) -> str:
     if isinstance(value, dict):
         return f"<{len(value)} ключей>"
     return str(type(value).__name__)
-
 
 class InspectDataFilesTool(Tool):
     name = "inspect_data_files"
@@ -1585,9 +1655,7 @@ class InspectDataFilesTool(Tool):
         else:
             rows.append(self._row(prefix or "(корень)", _type_name(node), node, "", 0))
 
-
 # ── реестр инструментов ──────────────────────────────────────
-
 
 ALL_TOOLS = (
     ListDirTool, ReadFileTool, GrepTool,
@@ -1595,7 +1663,6 @@ ALL_TOOLS = (
     InspectInterfacesTool, InspectDataIOTool, InspectEnvironmentTool,
     InspectDataFilesTool, ReadDocsTool,
 )
-
 
 def build_tools(config: Optional[Dict[str, Any]] = None) -> List[Tool]:
     """
@@ -1610,4 +1677,4 @@ def build_tools(config: Optional[Dict[str, Any]] = None) -> List[Tool]:
         t.set_mask_keys(mask_keys)
         tools.append(t)
     return tools
-           
+          
