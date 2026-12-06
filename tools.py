@@ -90,6 +90,11 @@ ARTIFACT_FILES = {"server_report.json", "package-lock.json", "poetry.lock",
 DATACLASS_DECORATORS = ("dataclass", "dataclasses.dataclass")
 ENUM_BASE_NAMES = ("Enum", "IntEnum", "StrEnum", "Flag", "IntFlag")
 
+# Эшелон 2: модули, импорты которых определяют главный оркестратор.
+# Если .py-файл содержит __main__-guard И импортирует хотя бы один якорь,
+# это главная точка входа продукта; остальные — вспомогательные CLI-утилиты.
+CORE_MODULES = {"agent", "planner", "builder", "assembler", "dossier"}
+
 def attach_data(text: str, data: Dict[str, Any]) -> str:
     """Прикрепляет структурированные данные к тексту наблюдения."""
     return text + JSON_MARKER + json.dumps(data, ensure_ascii=False)
@@ -603,18 +608,33 @@ class InspectInterfacesTool(Tool):
                 tree = ast.parse(self._read(f))
             except (SyntaxError, UnicodeDecodeError, OSError):
                 continue
+
+            # Эшелон 2: собираем имена импортируемых модулей (головы dotted-имён)
+            module_imports: Set[str] = set()
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Import):
+                    for a in node.names:
+                        module_imports.add(a.name.split(".")[0])
+                elif isinstance(node, ast.ImportFrom) and node.module:
+                    module_imports.add(node.module.split(".")[0])
+            imports_core = bool(module_imports & CORE_MODULES)
+
             for node in ast.walk(tree):
                 if isinstance(node, ast.If) and self._is_main_guard(node.test):
                     called = [_call_name(c) for c in _walk_calls(node)]
                     entries.append({"path": rel, "line": node.lineno,
                                     "kind": "guard",
-                                    "calls": [c for c in called if c][:6]})
+                                    "calls": [c for c in called if c][:6],
+                                    "primary": imports_core})
+
             for node in tree.body:
                 if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) \
                         and node.name in ("main", "cli", "run", "app"):
                     entries.append({"path": rel, "line": node.lineno,
                                     "kind": "function", "name": node.name,
-                                    "async": isinstance(node, ast.AsyncFunctionDef)})
+                                    "async": isinstance(node, ast.AsyncFunctionDef),
+                                    "primary": imports_core})
+
             cli += self._parse_cli(tree, rel)
         for name in ("pyproject.toml", "setup.py", "setup.cfg"):
             p = root / name

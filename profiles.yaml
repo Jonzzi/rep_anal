@@ -208,7 +208,8 @@ products:
       - environment         # § 4 Технические средства
       - documentation       # § 1, 2, 4 — невыводимо из кода
       - excerpts            # § 3.1, 3.2 — алгоритм и методы по коду
-
+      - product_outputs     # § 7 — выходные артефакты продукта (не из кода)
+      
     required_roles:
       - general_info
       - functional_purpose
@@ -264,7 +265,7 @@ products:
         depends_on: [algorithm, methods]
       external_links:
         description: "Связи программы с другими программами и внешними службами"
-        needs: [environment, interfaces, documentation]
+        needs: [environment, interfaces, documentation, deps, datafiles]
         min_chars: 300
         tables: [external_links]
         depends_on: [structure]
@@ -285,13 +286,13 @@ products:
         depends_on: [technical_means]
       input_data:
         description: "Характер, организация, формат и кодирование входных данных"
-        needs: [dataflow, datafiles]
+        needs: [dataflow, datafiles, modules, documentation]
         min_chars: 400
         tables: [data_files, inputs, encodings]
         depends_on: [invocation]
       output_data:
         description: "Характер, организация, формат и кодирование выходных данных"
-        needs: [dataflow, datafiles]
+        needs: [dataflow, datafiles, modules, documentation, product_outputs]
         min_chars: 400
         tables: [outputs, data_formats]
         depends_on: [input_data]

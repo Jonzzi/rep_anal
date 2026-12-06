@@ -372,7 +372,10 @@ async def run_product(product_key: str, cfg: Dict[str, Any],
                 return result
 
             dossier = res.dossier
+            # Эшелон 2: детерминированный перечень выходных артефактов продукта
+            dossier.fill_product_outputs(profile, workdir)            
             dossier.save(dossier_path)
+
             force = True
             console.print(f"[green]Досье: {dossier.summary()}[/green]")
 
@@ -388,6 +391,8 @@ async def run_product(product_key: str, cfg: Dict[str, Any],
             result["dossier_complete"] = not result["missing_facts"]
         else:
             dossier = Dossier.load(dossier_path)
+            # Эшелон 2: даже для кэшированного досье актуализируем выходы
+            dossier.fill_product_outputs(profile, workdir)
             fresh = check_freshness(dossier, repo, dossier_path)
             if fresh.known and fresh.stale:
                 console.print(f"[yellow]⚠ {fresh.message()}[/yellow]")

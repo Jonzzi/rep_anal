@@ -45,7 +45,7 @@ except ImportError:                     # запасной вариант для
 
 FACT_TYPES = ("tree", "modules", "deps", "excerpts", "search",
               "interfaces", "dataflow", "environment", "datafiles",
-              "documentation", "subsystems")
+              "documentation", "subsystems", "product_outputs")
 
 # Имена разделов, которыми оперирует проверка полноты (правка 1.2).
 FACT_SECTIONS = FACT_TYPES
@@ -63,6 +63,7 @@ SECTION_LABELS = {
     "datafiles": "структура файлов данных",
     "documentation": "проектная документация",
     "subsystems": "карта подсистем",
+    "product_outputs": "выходные артефакты продукта",    
 }
 SECTION_TOOLS = {
     "tree": "list_dir",
@@ -76,6 +77,7 @@ SECTION_TOOLS = {
     "datafiles": "inspect_data_files",
     "documentation": "read_docs",
     "subsystems": "карта подсистем (отдельный этап)",
+    "product_outputs": "заполняется конвейером из профиля продукта",
 }
 
 
@@ -318,6 +320,19 @@ class DocsFacts:
 
 
 @dataclass
+class ProductOutputFacts:
+    """
+    Эшелон 2: выходные артефакты продукта — Markdown/DOCX-файлы,
+    манифесты и журналы в var/. Источник — конфигурация профиля,
+    а не анализ кода. Модель видит их в §7 и не выдумывает.
+    """
+    artifacts: List[Dict[str, Any]] = field(default_factory=list)
+
+    def has_any(self) -> bool:
+        return bool(self.artifacts)
+
+
+@dataclass
 class Subsystem:
     """Функциональная часть программы: назначение, состав, связи."""
     id: str
@@ -430,6 +445,7 @@ class Dossier:
     datafiles: DataFileFacts = field(default_factory=DataFileFacts)
     documentation: DocsFacts = field(default_factory=DocsFacts)
     subsystems: SubsystemMap = field(default_factory=SubsystemMap)
+    product_outputs: ProductOutputFacts = field(default_factory=ProductOutputFacts)
     files_seen: Set[str] = field(default_factory=set)
     tool_calls: int = 0
     notes: List[str] = field(default_factory=list)
@@ -472,6 +488,33 @@ class Dossier:
                 f"требований из документации: {s['doc_requirements']}, "
                 f"подсистем: {s['subsystems']}")
 
+    def fill_product_outputs(self, profile, work_dir: Path) -> None:
+        """
+        Эшелон 2: детерминированное заполнение перечня выходных артефактов
+        из профиля продукта. Вызывается в main.py после создания досье.
+        """
+        arts: List[Dict[str, Any]] = []
+        out_file = getattr(profile, "output_file", "") or ""
+        if out_file:
+            arts.append({"path": out_file, "format": "Markdown",
+                         "description": "основной документ продукта"})
+            docx = str(Path(out_file).with_suffix(".docx"))
+            arts.append({"path": docx, "format": "DOCX (ГОСТ 19.105-78)",
+                         "description": "печатная версия документа"})
+        work = Path(work_dir)
+        for name, desc in (
+            ("manifest.json", "состояние сборки (план, секции, попытки)"),
+            ("llm_calls.jsonl", "журнал вызовов LLM (метрики, профили)"),
+            ("explorer.log", "журнал исследования репозитория"),
+            ("planner.log", "журнал планирования документа"),
+            ("subsystems.log", "журнал построения карты подсистем"),
+        ):
+            p = work / name
+            arts.append({"path": str(p).replace("\\", "/"),
+                         "format": name.rsplit(".", 1)[-1].upper(),
+                         "description": desc})
+        self.product_outputs = ProductOutputFacts(artifacts=arts)
+
     # ── полнота (правка 1.2) ─────────────────────────────────
 
     def has_facts(self, kind: str) -> bool:
@@ -502,6 +545,8 @@ class Dossier:
             return bool(self.documentation.files)
         if kind == "subsystems":
             return bool(self.subsystems.subsystems)
+        if kind == "product_outputs":
+            return self.product_outputs.has_any()            
         return False
 
     def missing(self, required: Iterable[str]) -> List[str]:
@@ -657,7 +702,34 @@ class Dossier:
             return self._render_documentation(budget)
         if need == "subsystems":
             return self._render_subsystems(budget)
+        if need == "product_outputs":
+            return self._render_product_outputs(budget)            
         return ""
+
+    def _render_product_outputs(self, budget: int) -> str:
+        arts = self.product_outputs.artifacts
+        if not arts:
+            return ""
+        lines, used = ["ВЫХОДНЫЕ АРТЕФАКТЫ ПРОДУКТА:"], 30
+
+        def add(ln: str) -> bool:
+            nonlocal used
+            if used + len(ln) > budget:
+                return False
+            lines.append(ln)
+            used += len(ln)
+            return True
+
+        for a in arts:
+            path = a.get("path", "")
+            fmt = a.get("format", "")
+            desc = a.get("description", "")
+            ln = f"- {path} ({fmt})"
+            if desc:
+                ln += f" — {desc}"
+            if not add(ln):
+                break
+        return "\n".join(lines)
 
     def _render_tree(self, budget: int) -> str:
         if not self.tree:
@@ -866,15 +938,19 @@ class Dossier:
             used += len(ln)
             return True
 
-        for e in f.entries:
+        # Эшелон 2: primary-точки сначала
+        sorted_entries = sorted(f.entries, key=lambda e: (0 if e.get("primary") else 1))
+        for e in sorted_entries:
+            mark = " (ГЛАВНАЯ ТОЧКА ВХОДА)" if e.get("primary") else ""
             if e.get("kind") == "guard":
                 calls = ", ".join(e.get("calls", [])) or "—"
-                if not add(f"- {e['path']}:{e['line']} — блок запуска; вызывает: {calls}"):
+                if not add(f"- {e['path']}:{e['line']}{mark} — блок запуска; вызывает: {calls}"):
                     break
             else:
                 pref = "async " if e.get("async") else ""
-                if not add(f"- {e['path']}:{e['line']} — {pref}{e.get('name')}()"):
+                if not add(f"- {e['path']}:{e['line']}{mark} — {pref}{e.get('name')}()"):
                     break
+
         for m in f.manifests:
             if not add(f"- объявление {m['file']}: {m['name']} = {m['target']}"):
                 break
@@ -1124,6 +1200,7 @@ class Dossier:
             "documentation": vars(self.documentation),
             "files_seen": sorted(self.files_seen),
             "subsystems": self.subsystems.to_dict(),
+            "product_outputs": vars(self.product_outputs),            
             "tool_calls": self.tool_calls, "notes": self.notes,
         }
 
@@ -1156,6 +1233,8 @@ class Dossier:
         obj.files_seen = set(d.get("files_seen", []))
         obj.tool_calls = d.get("tool_calls", 0)
         obj.notes = d.get("notes", [])
+        obj.product_outputs = ProductOutputFacts(
+            **d.get("product_outputs", {"artifacts": []}))        
         obj.subsystems = SubsystemMap.from_dict(d.get("subsystems", {}))
         return obj
 
