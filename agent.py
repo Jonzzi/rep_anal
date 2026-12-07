@@ -1,57 +1,33 @@
 """
-agent.py — Explorer (этап 2 + правки уровней 0 и 1).
+agent.py — исследователь репозитория (Explorer).
 
 Единственная задача: исследовать репозиторий инструментами и завершиться
 сигналом {"action": "finish"}. Прозу не генерирует, файлы не пишет,
 о документах и диаграммах ничего не знает.
 
-Результат: ExplorationResult со статусом и ДОСЬЕ, собранным детерминированно
-из наблюдений инструментов.
+Результат: ExplorationResult со статусом и досье, собранным детерминированно
+из наблюдений инструментов. Разделы, заполняемые конвейером вне агента
+(граф связей, выходные артефакты продукта), исключены из его требований:
+агент не может их добрать, и ложные предупреждения о пробелах не печатаются.
 
-ПРАВКИ УРОВНЯ 0 — подключение объявленных в config.yaml ручек:
-  0.1 max_observation_chars ограничивает наблюдение В ИСТОРИИ АГЕНТА.
-      Досье получает полный вывод инструмента вместе с @@JSON@@-хвостом:
-      builder.add вызывается до усечения. Это ключевой инвариант.
-  0.2 tool_stats заполняется на каждом фактическом вызове инструмента:
-      calls, chars (произведено), ctx_chars (попало в контекст), errors.
-  0.3 Сводка исследования печатается на ВСЕХ выходах из run(), включая
-      успешный finish — раньше она была только при исчерпании лимита шагов.
-  0.4 dedupe_calls, allow_deferred_queue, verbose_steps,
-      warn_large_read_threshold читаются из конфигурации и действуют.
-
-ПРАВКИ УРОВНЯ 1 — качество свидетельств:
-  1.2 Пригодность отделена от полноты. usable отвечает «есть ли данные»,
-      missing_facts — «каких обязательных разделов нет». Пустой раздел
-      означает «не собиралось», а не «проверено — нет».
-      Добор: если агент сказал finish, но обязательные разделы пусты,
-      цикл НЕ завершается — недостающие инструменты ставятся в очередь.
-      Число доборов ограничено, чтобы не крутиться вечно.
-  1.3 read_docs регистрируется как инструмент; проектная документация
-      становится источником фактов о требованиях.
-  Предскан: analyze_python детерминирован, решение модели для него не нужно.
-      Обход AST выполняется до цикла и освобождает 19–22 шага из 35.
-
-СВЕДЕНИЕ РАЗЪЕЗДОВ:
-  Б2 Отдельное множество prescanned_calls для сигнатур предскана.
-     Сообщение дедупликации для них: «факты уже в досье; читай код узким
-     диапазоном» — вместо ложного «используй результат из истории».
-     Без этого предскан сжигал шаги агента на отклонённые вызовы.
-  Н1 usable учитывает модули из предскана: досье с 22 модулями, но без
-     вызовов инструментов, больше не признаётся непригодным.
-  Н2 Добор excerpts по инвентарю: при пустом разделе excerpts ставятся
-     чтения тел крупнейших модулей по номерам строк из предскана.
-     review.required_facts содержит excerpts — без этого добор невозможен,
-     и ревью всегда помечался «досье неполно».
-  Н6 Строка перекоса контекста в _print_stats печатается без markup=False
-     и без тегов внутри строки — теги [yellow] больше не выводятся буквально.
-  Защита от зацикливания read_docs: после первого вызова (успешного или
-     пустого) повторные вызовы блокируются жёстким сообщением. Модель Qwen 9B
-     интерпретирует задачу «найди документацию» как «найди для каждого модуля»
-     и тратит 20+ шагов на бесполезные поиски. Блокировка устраняет причину,
-     а не симптом.
-  Объединение read_file/read_file_range: _warn_large_read и _queue_excerpt_reads
-     теперь используют имя "read_file" (единый инструмент), а не "read_file_range".
-     Проверка диапазона выполняется по наличию start_line/end_line в args.
+Ключевые инварианты:
+  - max_observation_chars ограничивает наблюдение В ИСТОРИИ АГЕНТА;
+    досье получает полный вывод инструмента вместе с @@JSON@@-хвостом
+    (builder.add вызывается до усечения);
+  - tool_stats заполняется на каждом фактическом вызове инструмента;
+  - сводка исследования печатается на ВСЕХ выходах из run();
+  - dedupe_calls, allow_deferred_queue, verbose_steps,
+    warn_large_read_threshold читаются из конфигурации;
+  - пригодность (usable) отделена от полноты (complete): пустой раздел
+    означает «не собиралось», а не «проверено — нет»;
+  - добор пробелов: если агент сказал finish, но обязательные разделы пусты,
+    цикл НЕ завершается — недостающие инструменты ставятся в очередь;
+  - read_docs блокируется после первого вызова (успешного или пустого),
+    чтобы модель не тратила шаги на повторные поиски;
+  - предскан AST выполняется до цикла агента и освобождает шаги;
+  - единый инструмент read_file принимает опциональные параметры диапазона;
+  - добора excerpts по инвентарю выбирает модули ядра конвейера по графу,
+    а не по объёму: утилиты не вытесняют builder/planner/assembler.
 """
 from __future__ import annotations
 
@@ -77,7 +53,7 @@ DEFAULT_REQUIRED_FACTS = ("interfaces", "dataflow", "datafiles", "environment")
 
 # Соответствие раздела досье инструменту, который его наполняет.
 # "modules" и "excerpts" обрабатываются особо: modules — предсканом,
-# excerpts — чтением тел по инвентарю (Н2).
+# excerpts — чтением тел по инвентарю.
 SECTION_TOOL_MAP = {
     "tree": ("list_dir", {"path": "."}),
     "deps": ("detect_dependencies", {"path": "."}),
@@ -95,6 +71,11 @@ MAX_COMPLETION_ROUNDS = 2         # сколько раз принудитель
 EXCERPT_DOBOR_MODULES = 3         # сколько модулей читать при доборе excerpts
 EXCERPT_DOBOR_LINES = 120         # размер диапазона чтения тела
 MAX_TRUNCATED_RETRIES = 2         # сколько раз разрешить повтор усечённого вызова
+
+# Разделы, заполняемые конвейером, а не инструментами агента.
+# graph строится предсканом, product_outputs — из профиля продукта в main.py.
+# Агент не может их добрать, поэтому они исключены из его требований.
+PIPELINE_FILLED_FACTS = {"graph", "product_outputs"}
 
 
 def load_prompt(path: str) -> str:
@@ -122,17 +103,14 @@ class ExplorationResult:
 
     @property
     def usable(self) -> bool:
-        """
-        Н1: есть ли данные вообще. Учитывает и вызовы инструментов,
-        и модули из предскана. Полнота проверяется отдельно через complete.
-        """
+        """Есть ли данные вообще. Учитывает и вызовы инструментов, и модули из предскана."""
         if self.status not in (ExploreStatus.FINISHED, ExploreStatus.STEP_LIMIT):
             return False
         return self.dossier.tool_calls > 0 or bool(self.dossier.modules)
 
     @property
     def complete(self) -> bool:
-        """Правка 1.2: все обязательные для продукта разделы наполнены."""
+        """Все обязательные для продукта разделы наполнены."""
         return self.usable and not self.missing_facts
 
     def completeness_note(self) -> str:
@@ -154,18 +132,15 @@ class Explorer:
         self.max_degenerations = int(acfg.get("max_degenerations", 2))
         self.obs_preview_chars = int(acfg.get("obs_preview_chars", 200))
 
-        # ── правка 0.1: лимит наблюдения в истории агента ────
         self.max_observation_chars = int(acfg.get(
             "max_observation_chars", DEFAULT_MAX_OBSERVATION_CHARS))
 
-        # ── правка 0.4: ранее объявленные, но не читавшиеся ручки ──
         self.dedupe_calls = bool(acfg.get("dedupe_calls", True))
         self.allow_deferred_queue = bool(acfg.get("allow_deferred_queue", True))
         self.verbose_steps = bool(acfg.get("verbose_steps", False))
         self.warn_large_read_threshold = int(acfg.get(
             "warn_large_read_threshold", DEFAULT_WARN_LARGE_READ))
 
-        # ── правка 1.2: добор пробелов и предскан ────────────
         self.prescan_ast = bool(acfg.get("prescan_ast", True))
         self.force_completion = bool(acfg.get("force_completion", True))
         self.max_completion_rounds = int(acfg.get(
@@ -189,17 +164,13 @@ class Explorer:
         self.log_file.write_text(f"=== Explorer {datetime.now()} ===\n", encoding="utf-8")
 
         self.history: List[Dict] = []
-        # правка 0.2: calls — вызовы, chars — произведено, ctx_chars — в контексте
         self.tool_stats: Dict[str, Dict[str, int]] = {}
         self.previous_calls: Set[str] = set()
         self.pending_calls: List[Dict] = []
-        self.truncated_calls: Set[str] = set()   # сигнатуры усечённых наблюдений
-        # Б2: сигнатуры предсканированных модулей — отдельное множество
+        self.truncated_calls: Set[str] = set()
         self.prescanned_calls: Set[str] = set()
-        self.forced_sections: Set[str] = set()   # что уже добирали принудительно
-        # Упрямая модель: счётчик повторов усечённых вызовов
+        self.forced_sections: Set[str] = set()
         self._truncated_retry_count: Dict[str, int] = {}
-        # Защита от зацикливания read_docs: флаг «документация уже искалась»
         self._read_docs_done: bool = False
 
     # ── служебное ────────────────────────────────────────────
@@ -217,7 +188,7 @@ class Explorer:
 
     def _truncate_for_history(self, human: str, name: str) -> str:
         """
-        Правка 0.1: ограничение наблюдения, попадающего в историю агента.
+        Ограничение наблюдения, попадающего в историю агента.
         Применяется ТОЛЬКО к копии для LLM. Досье и observations полные.
         Формулировка смягчена: не провоцирует модель на «дочитывание».
         """
@@ -232,13 +203,11 @@ class Explorer:
 
     def _warn_large_read(self, name: str, args: Dict[str, Any]) -> None:
         """
-        Правка 0.4 + объединение read_file/read_file_range:
-        предупреждение о большом чтении ДО выполнения, в строках.
+        Предупреждение о большом чтении ДО выполнения, в строках.
         Проверяет наличие start_line/end_line в args (единый инструмент read_file).
         """
         if name != "read_file":
             return
-        # Если нет параметров диапазона — это чтение всего файла, не проверяем
         if "start_line" not in args and "end_line" not in args:
             return
         try:
@@ -257,12 +226,7 @@ class Explorer:
 
     def _print_stats(self, dossier: Optional[Dossier] = None,
                      required: Optional[List[str]] = None) -> None:
-        """
-        Правки 0.2–0.3: сводка на всех выходах из run().
-        Правка 1.2: полнота оценивается по разделам ДОСЬЕ, а не по факту вызова
-        инструмента — вызов мог вернуть пустой результат.
-        Н6: строка перекоса без тегов разметки внутри текста.
-        """
+        """Сводка на всех выходах из run(). Полнота оценивается по разделам досье."""
         console.print("\n[bold]📊 Статистика исследования:[/bold]")
         if not self.tool_stats:
             console.print("  [dim]инструменты не вызывались[/dim]")
@@ -290,7 +254,6 @@ class Explorer:
                           f"{total_ctx:7d} в контексте "
                           f"(~{total_ctx // 3} ток.)[/dim]")
 
-            # Н6: перекос контекста — без тегов внутри строки
             if total_ctx > 0:
                 top_name, top_st = rows[0]
                 share = top_st.get("ctx_chars", 0) / total_ctx
@@ -302,7 +265,6 @@ class Explorer:
                         style="yellow", markup=False)
                     self._log(f"CONTEXT SKEW: {top_name} {share:.0%}")
 
-        # Полнота по разделам досье (правка 1.2)
         if dossier is not None and required:
             gaps = dossier.missing(required)
             filled = [k for k in required if k not in gaps]
@@ -368,7 +330,6 @@ class Explorer:
             return {}
         extra = [b for b in blocks[1:] if "action" in b]
         if extra:
-            # правка 0.4: очередь отложенных вызовов управляется конфигом
             if self.allow_deferred_queue:
                 self.pending_calls.extend(extra)
             else:
@@ -378,7 +339,7 @@ class Explorer:
                 self._log(f"DEFERRED DROPPED: {names}")
         return first
 
-    # ── правка 1.2: добор недостающих разделов ───────────────
+    # ── добор недостающих разделов ───────────────────────────
 
     def _queue_missing(self, dossier: Dossier, required: List[str]) -> List[str]:
         """
@@ -386,15 +347,13 @@ class Explorer:
         Возвращает перечень разделов, которые действительно поставлены.
         Повторно один и тот же раздел не добираем — иначе цикл не сойдётся.
 
-        Н2: excerpts добираются чтением тел крупнейших модулей по номерам
-        строк из предскана. Это детерминированно и осмысленно.
+        excerpts добираются чтением тел модулей ядра по номерам строк из предскана.
         """
         queued: List[str] = []
         for kind in dossier.missing(required):
             if kind in self.forced_sections:
                 continue
 
-            # Н2: особый добор для excerpts — чтение тел по инвентарю
             if kind == "excerpts":
                 added = self._queue_excerpt_reads(dossier)
                 if added:
@@ -415,17 +374,21 @@ class Explorer:
 
     def _queue_excerpt_reads(self, dossier: Dossier) -> bool:
         """
-        Н2 + объединение read_file/read_file_range:
-        ставит в очередь read_file с параметрами диапазона для тел крупнейших модулей.
+        Ставит в очередь read_file с параметрами диапазона для тел модулей ядра.
         Диапазоны берутся из номеров строк классов и функций предскана.
-        Возвращает True, если хотя бы одно чтение поставлено.
+
+        Модули выбираются по принадлежности ядру конвейера (из графа досье),
+        а не по объёму: утилиты (llm_report, llm_probe, llm_errors) не вытесняют
+        builder/planner/assembler. При пустом графе — откат к сортировке по LOC.
         """
         if "read_file" not in self.tools:
             return False
-        mods = sorted(dossier.modules.values(), key=lambda m: -m.loc)
+        gf = dossier.graph
+        core = set(gf.core) | ({gf.orchestrator} if gf.orchestrator else set())
+        mods = sorted(dossier.modules.values(),
+                      key=lambda m: (m.path not in core, -m.loc))
         added = False
         for m in mods[:EXCERPT_DOBOR_MODULES]:
-            # Определяем диапазон: от первого класса/функции до конца или +N строк
             first_line = None
             for c in m.classes:
                 if c.line and (first_line is None or c.line < first_line):
@@ -457,8 +420,13 @@ class Explorer:
         """
         required_facts — обязательные разделы досье для продукта
         (profiles.required_facts). Умолчание — interfaces/dataflow/datafiles/environment.
+
+        Разделы из PIPELINE_FILLED_FACTS исключаются из требований агента:
+        они заполняются конвейером (предскан, main.py), агент не может их добрать.
+        Проверка полноты в main.py работает с полным списком из профиля.
         """
-        required = list(dict.fromkeys(required_facts or DEFAULT_REQUIRED_FACTS))
+        required = [k for k in dict.fromkeys(required_facts or DEFAULT_REQUIRED_FACTS)
+                    if k not in PIPELINE_FILLED_FACTS]
         builder = DossierBuilder(repo_path=str(self.repo_path))
         self.previous_calls.clear()
         self.pending_calls.clear()
@@ -475,7 +443,7 @@ class Explorer:
         self._log(f"TASK: {task[:400]}")
         self._log(f"REQUIRED FACTS: {', '.join(required)}")
 
-        # ── Детерминированный предскан AST (освобождает шаги агента) ──
+        # ── Детерминированный предскан AST ───────────────────
         inventory = ""
         if self.prescan_ast:
             try:
@@ -483,7 +451,6 @@ class Explorer:
                 prescanned = int(report.get("scanned", 0))
                 for sig in report.get("signatures", []):
                     self.previous_calls.add(sig)
-                    # Б2: отдельное множество для корректного сообщения дедупликации
                     self.prescanned_calls.add(sig)
                 failed = report.get("failed", [])
                 console.print(f"[dim]🔎 Предскан AST: модулей {prescanned}"
@@ -513,7 +480,7 @@ class Explorer:
                 return finish_result(ExploreStatus.INTERRUPTED, step, "stop_event")
 
             console.print(f"\n[bold cyan]─── Шаг {step} ───[/bold cyan]")
-            if self.verbose_steps:       # правка 0.4
+            if self.verbose_steps:
                 ctx_chars = sum(len(str(m.get("content", ""))) for m in self.history)
                 console.print(f"[dim]   (контекст: ~{ctx_chars // 3} ток., "
                               f"шагов: {step}/{self.max_steps})[/dim]")
@@ -555,7 +522,7 @@ class Explorer:
 
                 action = self._parse(raw)
 
-            # ── finish с проверкой полноты (правка 1.2) ──────
+            # ── finish с проверкой полноты ───────────────────
             if action.get("action") == "finish":
                 snapshot = builder.build()
                 gaps = snapshot.missing(required)
@@ -593,11 +560,7 @@ class Explorer:
                 sig = name + ":" + json.dumps(args, sort_keys=True, ensure_ascii=False)
                 executed = False
 
-                # ── Защита от зацикливания read_docs ─────────
-                # Модель Qwen 9B интерпретирует «найди документацию» как
-                # «найди для каждого модуля отдельно» и вызывает read_docs
-                # 20+ раз с разными паттернами. После первого вызова
-                # (успешного или пустого) дальнейшие поиски бесполезны.
+                # Защита от зацикливания read_docs
                 if name == "read_docs" and self._read_docs_done:
                     obs = ("❌ СИСТЕМНЫЙ БЛОК: read_docs уже вызывался. "
                            "Документация либо найдена и сохранена в досье, "
@@ -613,7 +576,6 @@ class Explorer:
                     console.print(f"⚠ неизвестный инструмент {name}", style="yellow")
 
                 elif self.dedupe_calls and sig in self.previous_calls:
-                    # Б2 + упрямая модель: три разных сообщения дедупликации
                     if sig in self.prescanned_calls:
                         obs = (f"{name} для этого файла уже выполнен предсканом AST. "
                                f"Факты (классы, методы, функции с номерами строк) "
@@ -622,7 +584,6 @@ class Explorer:
                         console.print(f"⚠ дубль {name} (предскан)", style="yellow")
 
                     elif sig in self.truncated_calls:
-                        # Упрямая модель: считаем повторы, на N-м — жёсткий блок
                         self._truncated_retry_count[sig] = \
                             self._truncated_retry_count.get(sig, 0) + 1
                         retry = self._truncated_retry_count[sig]
@@ -649,7 +610,7 @@ class Explorer:
 
                 else:
                     self.previous_calls.add(sig)
-                    self._warn_large_read(name, args)     # правка 0.4
+                    self._warn_large_read(name, args)
                     console.print(f"→ {name} {args}", style="yellow", markup=False)
                     stats = self.tool_stats.setdefault(
                         name, {"calls": 0, "chars": 0, "ctx_chars": 0, "errors": 0})
@@ -662,11 +623,9 @@ class Explorer:
                     except Exception as e:
                         obs = f"Ошибка {name}: {type(e).__name__}: {e}"
                         stats["errors"] += 1
-                    # ИНВАРИАНТ: досье получает ПОЛНЫЙ вывод с @@JSON@@-хвостом
                     builder.add(name, args, obs)
-                    stats["calls"] += 1                   # правка 0.2
+                    stats["calls"] += 1
 
-                    # Отмечаем завершение поиска документации
                     if name == "read_docs":
                         self._read_docs_done = True
                         found = "ПРОЕКТНАЯ ДОКУМЕНТАЦИЯ" in obs and "не найдена" not in obs
@@ -678,7 +637,6 @@ class Explorer:
                 observations.append({"step": step, "tool": name, "args": args,
                                      "observation": human})
 
-                # правка 0.1: усечение только копии для истории
                 human_ctx = self._truncate_for_history(human, name)
                 if executed:
                     stats = self.tool_stats[name]

@@ -13,11 +13,11 @@ llm:
   show_tokens: false
   connect_timeout_s: 10           # соединение короткое
   read_timeout_s: 1200            # чтение без лимита (потоковая генерация)
-  max_retries: 2
+  max_retries: 3
   retry_backoff_s: 1.5
   temperature: 0.2                # базовая; профили переопределяют
   repeat_penalty: 1.1             # мягкий; frequency/presence НЕ задавать
-  n_ctx: 77300                    # из llm_probe.py → /props → n_ctx
+  n_ctx: 168300                    # из llm_probe.py → /props → n_ctx
   reserve_tokens: 512             # запас под системные токены
   profiles_enabled: true          # false или --no-llm-profiles отключает
   profiles_verbose: false         # true — печатать профиль каждого вызова
@@ -67,10 +67,10 @@ llm:
 # ═══════════════════════════════════════════════════════════════
 
 agent:
-  max_steps: 50
+  max_steps: 60
   max_parse_failures: 3
   max_degenerations: 2
-  obs_preview_chars: 200          # сколько символов показывать в консоли
+  obs_preview_chars: 300          # сколько символов показывать в консоли
 
   # Лимит наблюдения, попадающего в ИСТОРИЮ АГЕНТА (не в досье).
   # Досье получает полный вывод инструмента вместе с @@JSON@@-хвостом.
@@ -123,9 +123,9 @@ planner:
 
 subsystems:
   enabled: true
-  min_subsystems: 2
-  max_subsystems: 20
-  max_attempts: 2
+  min_subsystems: 1
+  max_subsystems: 30
+  max_attempts: 3
 
 # ═══════════════════════════════════════════════════════════════
 #  Генератор секций

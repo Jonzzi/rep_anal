@@ -1,32 +1,13 @@
 """
-tables.py — детерминированные Markdown-таблицы из фактов досье (этап 10a + уровень 1).
+tables.py — детерминированные Markdown-таблицы из фактов досье.
 
 Таблицы строятся системой, а не языковой моделью: полнота и достоверность
-гарантированы источником фактов.
+гарантированы источником фактов. Ранг точки входа (primary/utility) и связи
+подсистем тоже детерминированы — их вычисляют dossier и subsystems по графу
+импортов, таблицы лишь отображают готовые признаки.
 
-ПРАВКИ УРОВНЯ 1 — качество свидетельств:
-  1.1 Таблица модулей различает функции УРОВНЯ МОДУЛЯ и методы классов.
-      Прежняя сводка «классов N, функций 0» читалась как «классы пустые» и
-      породила ложные секции о незавершённых прототипах. Классы dataclass/enum
-      помечаются явно: отсутствие методов у них — назначение, а не дефект.
-  1.2 Пустой раздел объявляется как «НЕ СОБИРАЛСЯ», а не «отсутствует».
-      Разница принципиальна: по несобранным данным утверждать об отсутствии
-      нельзя. Добавлена сводная таблица полноты свидетельств.
-  1.3 Новая таблица требований из проектной документации: ядра CPU, память,
-      диски, ОС, МРД, контейнеры, порты, интеграции. Эти сведения невыводимы
-      из кода в принципе — им нужен источник. environment_table дополняется
-      ими автоматически.
-  1.4 Значения конфигурации показываются полностью. Пометка «значения скрыты»
-      убрана: маскировка по подстроке ('token', 'auth') скрывала max_tokens,
-      show_tokens, reserve_tokens, chars_per_token — то есть именно бюджеты,
-      которые документация обязана описывать. Маскировка возможна только по
-      явному перечню имён на стороне инструмента; такие ключи помечаются
-      адресно, а не对整个 файлу.
-
-ДОПОЛНИТЕЛЬНО: устранён дамп конфигурации вместо описания. Параметры
-группируются по разделам, лимит строк поднят, усечение объявляет реальный
-показанный объём и причину. Справочники SECTION_LABELS / SECTION_TOOLS
-импортируются из dossier.py — единый источник истины.
+Справочники SECTION_LABELS / SECTION_TOOLS импортируются из dossier.py —
+единый источник истины для именования разделов и инструментов.
 """
 from __future__ import annotations
 
@@ -63,23 +44,23 @@ def md_table(headers: Sequence[str], rows: Iterable[Sequence[Any]],
     if not material:
         return empty_note
     head = "| " + " | ".join(_escape(h) for h in headers) + " |"
-    sep = "|" + "|".join("---" for _ in headers) + "|"
+    sep = "| " + " | ".join("---" for _ in headers) + " |"
     body = ["| " + " | ".join(row) + " |" for row in material]
     return "\n".join([head, sep] + body)
 
 
 def _not_collected(tool: str) -> str:
-    """Правка 1.2: единая формулировка для несобранного раздела."""
+    """Единая формулировка для несобранного раздела."""
     return f"{NOT_COLLECTED_NOTE} Инструмент: `{tool}`."
 
 
-# ── состав программы (правка 1.1) ────────────────────────────
-
+# ── состав программы ─────────────────────────────────────────
 
 def modules_table(dossier, limit: int = 60) -> str:
     """
-    Правка 1.1: метрика называется однозначно. Колонки «Функций модуля» и
-    «Методов в классах» разделены — прежняя единая «функций» вводила в заблуждение.
+    Метрика называется однозначно. Колонки «Функций модуля» и «Методов в классах»
+    разделены: прежняя единая «функций» вводила в заблуждение. Классы dataclass/enum
+    помечаются явно: отсутствие методов у них — назначение, а не дефект.
     """
     mods = sorted(getattr(dossier, "modules", {}).values(), key=lambda m: -m.loc)
     if not mods:
@@ -108,8 +89,8 @@ def modules_table(dossier, limit: int = 60) -> str:
 
 def classes_table(dossier, limit: int = 80) -> str:
     """
-    Правка 1.1: методы перечисляются, классы dataclass/enum помечаются.
-    Отсутствие методов у структуры данных объясняется, а не выглядит дефектом.
+    Методы перечисляются, классы dataclass/enum помечаются. Отсутствие методов
+    у структуры данных объясняется, а не выглядит дефектом.
     """
     classes = []
     for mod in getattr(dossier, "modules", {}).values():
@@ -150,20 +131,17 @@ def classes_table(dossier, limit: int = 80) -> str:
     return table
 
 
-# ── параметры конфигурации (правки 1.4 и устранение дампа) ───
-
+# ── параметры конфигурации ───────────────────────────────────
 
 def configuration_tables(dossier, max_rows_per_file: int = 200,
                          group_by_section: bool = True) -> str:
     """
-    Правка 1.4: значения показываются полностью, пометка о сокрытии снята.
-    Устранение дампа: параметры группируются по разделам верхнего уровня,
-    лимит поднят, усечение объявляет реальный объём.
+    Значения показываются полностью. Параметры группируются по разделам
+    верхнего уровня, лимит поднят, усечение объявляет реальный объём.
     """
     files = getattr(getattr(dossier, "datafiles", None), "files", []) or []
     if not files:
         return _not_collected("inspect_data_files")
-
     blocks: List[str] = []
     for info in files:
         rows = info.get("rows", []) or []
@@ -174,7 +152,6 @@ def configuration_tables(dossier, max_rows_per_file: int = 200,
             title += (f" (скрыты по явному перечню: {', '.join(masked_keys[:5])}"
                       + (f" и ещё {len(masked_keys) - 5}" if len(masked_keys) > 5 else "")
                       + ")")
-
         shown = rows[:max_rows_per_file]
         if group_by_section:
             body = _grouped_parameter_tables(shown)
@@ -184,7 +161,6 @@ def configuration_tables(dossier, max_rows_per_file: int = 200,
                 [[r["key"], r["type"], r.get("value", ""), r.get("desc", "")]
                  for r in shown],
                 empty_note="Разбираемые параметры не обнаружены.")
-
         tail = ""
         if total > len(shown):
             tail = (f"\n\nПоказано {len(shown)} из {total} параметров. "
@@ -206,7 +182,6 @@ def _grouped_parameter_tables(rows: List[Dict[str, Any]]) -> str:
         key = str(r.get("key", ""))
         section = key.split(".", 1)[0] if "." in key else "(корень)"
         groups.setdefault(section, []).append(r)
-
     blocks: List[str] = []
     for section, items in groups.items():
         meaningful = [r for r in items
@@ -244,41 +219,67 @@ def parameters_table(dossier, only_masked: bool = False,
 
 # ── вызов программы ──────────────────────────────────────────
 
-
 def entry_points_table(dossier) -> str:
+    """
+    Главная точка входа — первой, утилиты помечены. Признаки primary/utility
+    проставляет dossier по графу импортов при ингесте наблюдения inspect_interfaces.
+    """
     f = getattr(dossier, "interfaces", None)
     if f is None or not (f.entries or f.manifests or f.containers):
         return _not_collected("inspect_interfaces")
+
+    def rank(e):
+        return (0 if e.get("primary") else (2 if e.get("utility") else 1),
+                e.get("path", ""), e.get("line", 0))
+
+    def role(e):
+        if e.get("primary"):
+            return "главная точка входа"
+        if e.get("utility"):
+            return "вспомогательная утилита"
+        return "—"
+
     rows = []
-    for e in f.entries:
+    for e in sorted(f.entries, key=rank):
         if e.get("kind") == "guard":
             purpose = "Блок запуска: " + (", ".join(e.get("calls", [])) or "—")
         else:
             pref = "асинхронная " if e.get("async") else ""
             purpose = f"{pref}функция {e.get('name')}()"
-        rows.append([f"{e['path']}:{e['line']}", purpose])
+        rows.append([f"{e['path']}:{e['line']}", purpose, role(e)])
     for m in f.manifests:
-        rows.append([m["file"], f"Объявление команды {m['name']} → {m['target']}"])
+        rows.append([m["file"], f"Объявление команды {m['name']} → {m['target']}", "—"])
     for c in f.containers:
-        rows.append([c["file"], f"{c['directive']} {' '.join(c['value'])}"])
-    return md_table(["Расположение", "Способ вызова"], rows)
+        rows.append([c["file"], f"{c['directive']} {' '.join(c['value'])}", "—"])
+    return md_table(["Расположение", "Способ вызова", "Роль"], rows)
 
 
 def cli_arguments_table(dossier) -> str:
+    """
+    Владелец аргумента показан явно, аргументы главной точки — первыми.
+    Без колонки владельца флаги --json/--config/--product разных парсеров
+    выглядели неразличимыми дублями.
+    """
     f = getattr(dossier, "interfaces", None)
     if f is None or not f.cli:
         return _not_collected("inspect_interfaces")
+
+    def rank(a):
+        return (0 if a.get("primary") else (2 if a.get("utility") else 1),
+                a.get("path", ""), a.get("line", 0))
+
     rows = []
-    for a in f.cli:
+    for a in sorted(f.cli, key=rank):
         rows.append([", ".join(a["flags"]),
+                     a.get("path", "—"),
                      a.get("default") if a.get("default") is not None else "—",
                      "да" if a.get("required") else "нет",
                      a.get("help", "")])
-    return md_table(["Аргумент", "Значение по умолчанию", "Обязательный", "Назначение"], rows)
+    return md_table(["Аргумент", "Владелец (модуль)", "Значение по умолчанию",
+                     "Обязательный", "Назначение"], rows)
 
 
 # ── данные ───────────────────────────────────────────────────
-
 
 def data_formats_table(dossier) -> str:
     f = getattr(dossier, "dataflow", None)
@@ -332,8 +333,7 @@ def data_files_table(dossier) -> str:
     return md_table(["Файл", "Формат", "Параметров"], rows)
 
 
-# ── требования из документации (правка 1.3) ──────────────────
-
+# ── требования из документации ───────────────────────────────
 
 def doc_requirements_table(dossier) -> str:
     """
@@ -381,13 +381,12 @@ def documentation_table(dossier) -> str:
 
 # ── среда и связи ────────────────────────────────────────────
 
-
 def environment_table(dossier) -> str:
     """
     Требования к среде исполнения. Три источника:
-      1) манифесты и код (версия Python, ОС, контейнеры);
-      2) переменные окружения — прочитанные в коде и объявленные в .env;
-      3) правка 1.3 — требования из проектной документации (ядра, память, МРД).
+    1) манифесты и код (версия Python, ОС, контейнеры);
+    2) переменные окружения — прочитанные в коде и объявленные в .env;
+    3) требования из проектной документации (ядра, память, МРД).
     Без третьего источника проект с требованиями только в документации
     показал бы пустую таблицу.
     """
@@ -403,21 +402,17 @@ def environment_table(dossier) -> str:
         if f.env_vars:
             rows.append(["Переменные окружения (используются в коде)",
                          ", ".join(dict.fromkeys(f.env_vars)), "код"])
-
     for info in getattr(getattr(dossier, "datafiles", None), "files", []) or []:
         if info.get("format") == "переменные окружения":
             names = [r["key"] for r in info.get("rows", []) or []]
             if names:
                 rows.append([f"Переменные окружения (объявлены в {info['path']})",
                              ", ".join(dict.fromkeys(names)), info["path"]])
-
-    # Правка 1.3: требования из документации идут с указанием источника
     docs = getattr(dossier, "documentation", None)
     for r in (getattr(docs, "requirements", []) or [] if docs else []):
         cat = DOC_CATEGORY_LABELS.get(str(r.get("category", "")),
                                       str(r.get("category", "прочее")))
         rows.append([cat, r.get("text", ""), f"{r['path']}:{r['line']}"])
-
     if not rows:
         return _not_collected("inspect_environment / read_docs")
     return md_table(["Требование", "Значение", "Источник"], rows)
@@ -438,14 +433,11 @@ def external_links_table(dossier) -> str:
         for p in f.processes:
             rows.append(["Сторонняя программа", p["call"], p.get("cmd") or "—",
                          f"{p['path']}:{p['line']}"])
-
-    # Интеграции, заявленные в документации, но не видимые в коде
     docs = getattr(dossier, "documentation", None)
     for r in (getattr(docs, "requirements", []) or [] if docs else []):
         if str(r.get("category")) == "integration":
             rows.append(["Интеграция (по документации)", r.get("text", ""), "—",
                          f"{r['path']}:{r['line']}"])
-
     if not rows:
         return _not_collected("inspect_environment / read_docs")
     return md_table(["Вид связи", "Средство обращения", "Адрес или команда",
@@ -464,7 +456,11 @@ def dependencies_table(dossier) -> str:
 
 
 def subsystems_table(dossier) -> str:
-    """Состав подсистем и их соответствие исходным текстам (приложение к документу)."""
+    """
+    Состав подсистем и их соответствие исходным текстам (приложение к документу).
+    Связи между подсистемами построены системой из графа импортов исходных
+    модулей (в обоих направлениях), а не заданы языковой моделью.
+    """
     subs = getattr(getattr(dossier, "subsystems", None), "subsystems", []) or []
     if not subs:
         return "Карта подсистем не построена."
@@ -473,11 +469,42 @@ def subsystems_table(dossier) -> str:
     for s in subs:
         links = ", ".join(names.get(x, x) for x in s.links) or "—"
         rows.append([s.name, s.purpose, ", ".join(s.modules), links])
-    return md_table(["Подсистема", "Назначение", "Состав", "Взаимодействует с"], rows)
+    table = md_table(["Подсистема", "Назначение", "Состав", "Взаимодействует с"], rows)
+    return table + ("\n\nПримечание: связи между подсистемами построены системой "
+                    "из графа импортов исходных модулей (в обоих направлениях), "
+                    "а не заданы языковой моделью.")
 
 
-# ── полнота свидетельств (правка 1.2) ────────────────────────
+# ── граф связей модулей ──────────────────────────────────────
 
+def module_graph_table(dossier) -> str:
+    """
+    Граф связей модулей — детерминированный, из импортов предскана.
+    Даёт проверяемое основание для колонки «Взаимодействует с» и для
+    ранга точки входа. Подключается через profiles.yaml: tables: [module_graph].
+    """
+    gf = getattr(dossier, "graph", None)
+    if gf is None or not getattr(gf, "edges", None):
+        return "Граф связей модулей не построен."
+    rows = []
+    utilities = set(getattr(gf, "utilities", []))
+    orchestrator = getattr(gf, "orchestrator", "")
+    for m in sorted(gf.edges, key=lambda x: (x in utilities, x)):
+        if m == orchestrator:
+            role = "главный модуль"
+        elif m in utilities:
+            role = "утилита вне ядра"
+        else:
+            role = "ядро"
+        rows.append([m, role,
+                     ", ".join(gf.edges.get(m, [])) or "—",
+                     ", ".join(gf.reverse.get(m, [])) or "—",
+                     ", ".join(gf.external.get(m, [])[:8]) or "—"])
+    return md_table(["Модуль", "Роль", "Использует", "Используется в",
+                     "Внешние библиотеки"], rows)
+
+
+# ── полнота свидетельств ─────────────────────────────────────
 
 def evidence_coverage_table(dossier, required: Optional[Iterable[str]] = None) -> str:
     """
@@ -534,11 +561,16 @@ def _fallback_has_facts(dossier, kind: str) -> bool:
     if kind == "subsystems":
         f = getattr(dossier, "subsystems", None)
         return bool(f and f.subsystems)
+    if kind == "product_outputs":
+        f = getattr(dossier, "product_outputs", None)
+        return bool(f and getattr(f, "artifacts", None))
+    if kind == "graph":
+        f = getattr(dossier, "graph", None)
+        return bool(f and getattr(f, "edges", None))
     return False
 
 
 # ── реестр таблиц ────────────────────────────────────────────
-
 
 TABLE_BUILDERS = {
     "configuration": configuration_tables,
@@ -554,12 +586,12 @@ TABLE_BUILDERS = {
     "inputs": lambda d: io_operations_table(d, "read"),
     "outputs": lambda d: io_operations_table(d, "write"),
     "subsystems": subsystems_table,
-    # Новые таблицы уровня 1
     "modules": modules_table,
     "classes": classes_table,
     "doc_requirements": doc_requirements_table,
     "documentation": documentation_table,
     "evidence_coverage": evidence_coverage_table,
+    "module_graph": module_graph_table,
 }
 
 

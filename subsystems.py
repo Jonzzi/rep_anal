@@ -1,14 +1,17 @@
 """
-subsystems.py — построение карты подсистем (этап 11).
+subsystems.py — построение карты подсистем.
 
 Агрегирует модули в функциональные блоки для крупноблочного описания программы.
 Адресат — Заказчик, поэтому наименования подсистем функциональные, на русском
 языке, а не имена файлов или классов.
 
-Модель данных (Subsystem, SubsystemMap) определена в dossier.py: слой данных
-не зависит от слоя построения. Здесь только логика агрегации и валидации.
-Для совместимости с кодом, импортирующим эти классы из subsystems, оба имени
-реэкспортируются.
+Разделение ответственности:
+  - модель данных (Subsystem, SubsystemMap) и граф связей живут в dossier.py;
+  - здесь только логика агрегации и валидации;
+  - СВЯЗИ между подсистемами считает система агрегацией рёбер графа импортов,
+    модель отвечает лишь за наименование, назначение и состав блоков.
+    Благодаря этому связи воспроизводимы между прогонами и не зависят от
+    того, какие идентификаторы придумала модель.
 
 Карта не является точкой отказа: при сбое модели применяется детерминированная
 группировка по каталогам, для плоской структуры — по уровням графа зависимостей.
@@ -16,8 +19,8 @@ subsystems.py — построение карты подсистем (этап 1
 сохраняются в detail, чтобы в приложении к документу по ГОСТ было видно,
 как построена карта.
 
-P2: вид вызова передаётся явно как kind="subsystems", что позволяет
-телеметрии и резолверу профилей отличать этот вызов от plan.
+Вид вызова передаётся явно как kind="subsystems": телеметрия и резолвер профилей
+отличают его от plan.
 """
 from __future__ import annotations
 
@@ -29,14 +32,16 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from rich.console import Console
 
-from dossier import Dossier, Subsystem, SubsystemMap
+from dossier import (Dossier, Subsystem, SubsystemMap,
+                     aggregate_subsystem_links, build_graph_facts)
 from llm import LLMClient, StopReason
 
 console = Console()
 
 CYRILLIC_RX = re.compile(r"[А-Яа-яЁё]")
 IDENTIFIER_RX = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
-# FILE_NAME_RX = re.compile(r"[\w\-]+\.[A-Za-z0-9]{1,6}")
+# Расширение обязано начинаться с буквы: иначе номера стандартов
+# («ГОСТ 19.105-78») и версии («2.0») принимаются за имена файлов.
 FILE_NAME_RX = re.compile(r"[\w\-]+\.[A-Za-z][A-Za-z0-9]{0,5}")
 
 MIN_SUBSYSTEMS = 2
@@ -46,46 +51,22 @@ MAX_MODULES_PER_SUBSYSTEM = 40
 
 # ── вспомогательное ──────────────────────────────────────────
 
-def _module_graph(dossier: Dossier) -> Dict[str, set]:
-    """Граф зависимостей между изученными модулями по их импортам."""
-    known = set(dossier.modules)
-    stems = {Path(m).stem: m for m in known}
-    graph: Dict[str, set] = {m: set() for m in known}
-    for path, mod in dossier.modules.items():
-        for imp in mod.imports:
-            names = re.findall(r"[A-Za-z_][A-Za-z0-9_.]*", imp)
-            for name in names:
-                head = name.split(".")[0]
-                target = stems.get(head)
-                if target and target != path:
-                    graph[path].add(target)
-    return graph
-
-
-def _levels(graph: Dict[str, set]) -> Dict[str, int]:
-    """Уровень модуля = длина наибольшей цепочки зависимостей до него."""
-    depth: Dict[str, int] = {}
-    visiting: set = set()
-
-    def visit(node: str) -> int:
-        if node in depth:
-            return depth[node]
-        if node in visiting:
-            return 0
-        visiting.add(node)
-        deps = graph.get(node, set())
-        value = 0 if not deps else 1 + max(visit(d) for d in sorted(deps))
-        visiting.discard(node)
-        depth[node] = value
-        return value
-
-    for node in sorted(graph):
-        visit(node)
-    return depth
+def _graph_of(dossier: Dossier):
+    """
+    Граф досье. Для досье, собранных до появления графа, — пересборка из
+    импортов предскана. Слой построения не строит граф сам, а берёт готовый факт.
+    """
+    if not dossier.graph.has_any() and dossier.modules:
+        dossier.graph = build_graph_facts(dossier)
+    return dossier.graph
 
 
 def _functional_name(modules: List[str], dossier: Dossier) -> str:
-    """Функциональное наименование группы из назначений её модулей."""
+    """
+    Функциональное наименование группы из назначений её модулей.
+    Префикс «имя.py — » срезается ДО разбиения на предложения, иначе точка
+    в имени файла обрывала фразу и слов не находилось вовсе.
+    """
     docs = [dossier.modules[m].doc for m in modules if m in dossier.modules]
     words: List[str] = []
     for doc in docs:
@@ -137,31 +118,40 @@ class SubsystemMapper:
         last = ""
         feedback = ""
         for attempt in range(1, self.max_attempts + 1):
-            # P2: явный вид вызова — отличается от kind="plan" планировщика
             res = await self.llm.complete(
                 [{"role": "user", "content": prompt + feedback}], kind="subsystems")
             self._log(f"attempt {attempt}: stop={res.stop_reason.value} "
                       f"chars={res.chars} detail={res.detail}")
+
             if res.stop_reason != StopReason.DONE:
                 last = f"{res.stop_reason.value}: {res.detail}"
+                feedback = ("\n\nПРЕДЫДУЩИЙ ОТВЕТ НЕ ПРИНЯТ: " + last +
+                            ". Верни РОВНО ОДИН JSON целиком, без пояснений, "
+                            "и существенно короче.")
                 console.print(f"[yellow]⚠ Карта подсистем: {last} "
                               f"({attempt}/{self.max_attempts})[/yellow]")
                 continue
 
             candidate, notes = self._parse(res.text, dossier)
             if candidate is not None:
+                # Связи считает система, а не модель: агрегация рёбер графа
+                # в обоих направлениях. Только исходящие оставили бы llm.py,
+                # tools.py, md_to_docx.py без связей — их импортируют, а не они.
+                aggregate_subsystem_links(candidate.subsystems, _graph_of(dossier))
+                notes.append("связи построены из графа импортов (детерминированно)")
+                linked = sum(1 for s in candidate.subsystems if s.links)
                 console.print(f"[green]✅ Карта подсистем: "
-                              f"{len(candidate.subsystems)} блоков[/green]")
+                              f"{len(candidate.subsystems)} блоков, "
+                              f"связи у {linked}[/green]")
                 for s in candidate.subsystems:
                     console.print(f"   • {s.name} ({len(s.modules)} модулей)",
                                   markup=False)
                 if notes:
-                    console.print(f"[dim]нормализация: {'; '.join(notes)}[/dim]")
+                    console.print(f"[dim]нормализация/основание: {'; '.join(notes)}[/dim]")
                 self._log(f"accepted: {[s.name for s in candidate.subsystems]}")
                 return self._mark(candidate, "llm", "; ".join(notes))
 
             last = "; ".join(notes)
-
             feedback = ("\n\nПРЕДЫДУЩАЯ КАРТА ОТКЛОНЕНА: " + last +
                         ". Верни исправленный JSON целиком. Сверь состав со списком: "
                         "КАЖДЫЙ модуль должен быть назначен ровно одной подсистеме, без пропусков.")
@@ -182,11 +172,11 @@ class SubsystemMapper:
     # ── запрос к модели ──────────────────────────────────────
 
     def _prompt(self, dossier: Dossier) -> str:
-        graph = _module_graph(dossier)
+        gf = _graph_of(dossier)
         lines = []
         for path, mod in sorted(dossier.modules.items(), key=lambda x: -x[1].loc):
             purpose = (mod.doc or "").replace("\n", " ")[:160]
-            deps = ", ".join(sorted(graph.get(path, set()))) or "—"
+            deps = ", ".join(gf.edges.get(path, [])) or "—"
             lines.append(f"- {path} ({mod.loc} строк): {purpose}\n"
                          f"    использует: {deps}")
         catalogue = "\n".join(lines)
@@ -209,12 +199,12 @@ class SubsystemMapper:
 ТРЕБОВАНИЯ К СОСТАВУ:
 - Каждый модуль отнесён РОВНО К ОДНОЙ подсистеме
 - Перечислены ВСЕ модули из списка выше, без пропусков и добавлений
-- Связи (links) указывают на идентификаторы других подсистем этой карты
+- Связи между подсистемами НЕ указывай: их строит система из графа импортов
 
 ФОРМАТ ОТВЕТА — РОВНО ОДИН JSON, без markdown-обёрток и пояснений:
 {{"subsystems":[{{"id":"collect","name":"Сбор сведений о программе",
 "purpose":"Что делает подсистема, одно-два предложения",
-"modules":["tools.py","agent.py"],"links":["build"]}}]}}"""
+"modules":["tools.py","agent.py"]}}]}}"""
 
     # ── разбор и валидация ───────────────────────────────────
 
@@ -284,7 +274,7 @@ class SubsystemMapper:
                 id=sid, name=name,
                 purpose=str(item.get("purpose", ""))[:400],
                 modules=mods,
-                links=[str(x) for x in item.get("links", [])][:12]))
+                links=[]))          # связи заполнит система после разбора
 
         missing = known - set(assigned)
         if missing:
@@ -295,13 +285,6 @@ class SubsystemMapper:
             return None, [f"подсистем {len(subs)} < минимума {self.min_subsystems}"]
         if len(subs) > self.max_subsystems:
             return None, [f"подсистем {len(subs)} > максимума {self.max_subsystems}"]
-
-        valid_ids = {s.id for s in subs}
-        for s in subs:
-            bad = [x for x in s.links if x not in valid_ids or x == s.id]
-            if bad:
-                notes.append(f"'{s.id}': связи {bad} удалены")
-            s.links = [x for x in s.links if x in valid_ids and x != s.id]
 
         return SubsystemMap(subs), notes
 
@@ -345,6 +328,7 @@ class SubsystemMapper:
     def _fallback(self, dossier: Dossier) -> SubsystemMap:
         """Каталоги; для плоской структуры — уровни графа зависимостей."""
         modules = sorted(dossier.modules)
+        gf = _graph_of(dossier)
         groups: Dict[str, List[str]] = {}
         by_dir: Dict[str, List[str]] = {}
         for m in modules:
@@ -357,7 +341,7 @@ class SubsystemMapper:
                 groups[key] = items
             basis = "группировка по каталогам"
         else:
-            levels = _levels(_module_graph(dossier))
+            levels = gf.levels
             for m in modules:
                 groups.setdefault(f"уровень {levels.get(m, 0)}", []).append(m)
             basis = "группировка по уровням зависимостей"
@@ -379,18 +363,9 @@ class SubsystemMapper:
                 purpose=f"Функциональная группа ({basis}): " + ", ".join(items[:6]),
                 modules=items))
 
-        graph = _module_graph(dossier)
-        owner = {m: s.id for s in subs for m in s.modules}
-        for s in subs:
-            targets = set()
-            for m in s.modules:
-                for dep in graph.get(m, set()):
-                    other = owner.get(dep)
-                    if other and other != s.id:
-                        targets.add(other)
-            s.links = sorted(targets)
+        aggregate_subsystem_links(subs, gf)
 
-        return SubsystemMap(subs, "fallback", basis)
+        return SubsystemMap(subs, "fallback", basis + "; связи из графа импортов")
 
     @staticmethod
     def _reason(reason: str, fallback: SubsystemMap) -> str:

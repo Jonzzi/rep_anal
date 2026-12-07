@@ -1,5 +1,5 @@
 """
-dossier.py — детерминированный сбор фактов о репозитории (этап 10a + правки уровня 1).
+dossier.py — детерминированный сбор фактов о репозитории.
 
 Инварианты:
   - каждая секция получает базовый инвентарь известных файлов независимо от needs;
@@ -8,29 +8,31 @@ dossier.py — детерминированный сбор фактов о ре�
   - несколько разнесённых участков на файл (по умолчанию 2);
   - покрытие прежде детализации при ограниченном бюджете.
 
-ПРАВКИ УРОВНЯ 1 — качество свидетельств:
-  1.1 ClassFact хранит методы со признаками, ModuleFact — methods_total.
-      Метрика называется однозначно: «функций модуля» и «методов в классах».
-      Класс dataclass/enum объясняет отсутствие методов, а не выглядит дефектом.
-      Разбор терпит и старый формат инструмента (methods — список имён),
-      и новый (methods — список словарей).
-  1.2 Проверка полноты: has_facts() / missing(required) / completeness_note().
-      Пустой раздел отличается от «проверено — нет»: пустота означает
-      «не собиралось», и утверждать об отсутствии по ней нельзя.
-  1.3 Новый тип фактов documentation: документы, разделы, извлечённые требования.
-      Требования к техническим средствам невыводимы из кода — им нужен источник.
-  1.4 Значения конфигурации больше не скрываются на уровне досье; пометка
-      «значения скрыты» убрана. Маскировка возможна только по явному перечню
-      имён на стороне инструмента.
+Слой данных не зависит от слоя построения: граф связей модулей строится здесь
+из импортов предскана и служит единственным источником истины для ранга точки
+входа, состава ядра и связей подсистем. Построитель карты (subsystems.py) и
+таблицы (tables.py) читают готовый факт, а не выводят структуру заново.
 
-ДОПОЛНИТЕЛЬНО: prescan_python() — детерминированный обход AST без вызова LLM.
-      Освобождает шаги агента, которые раньше уходили на analyze_python
-      по каждому модулю (19–22 шага из 35).
+Типы фактов:
+  modules      — AST-структура: классы с методами и признаками dataclass/enum,
+                 функции уровня модуля отдельно от методов классов;
+  documentation— проектная документация как источник требований, невыводимых
+                 из кода (ядра CPU, память, ОС, МРД, порты, интеграции);
+  product_outputs — выходные артефакты продукта из профиля, не из анализа кода;
+  graph        — рёбра импортов, внешние библиотеки по модулям, уровни
+                 зависимостей, ядро конвейера и standalone-утилиты.
+
+Пустой раздел означает «не собиралось», а не «проверено — нет»: полнота
+проверяется через has_facts() / missing() / completeness_note().
+
+prescan_python() — детерминированный обход AST без вызова LLM: освобождает шаги
+агента, которые раньше уходили на analyze_python по каждому модулю.
 """
 from __future__ import annotations
 
 import json
 import re
+import sys
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
@@ -38,16 +40,16 @@ from typing import Any, Dict, Iterable, List, Optional, Set
 
 from tools import SKIP_DIRS, split_observation
 
-try:                                    # доступно после правок tools.py
+try:
     from tools import is_excluded as _tools_is_excluded
 except ImportError:                     # запасной вариант для старой версии tools
     _tools_is_excluded = None
 
 FACT_TYPES = ("tree", "modules", "deps", "excerpts", "search",
               "interfaces", "dataflow", "environment", "datafiles",
-              "documentation", "subsystems", "product_outputs")
+              "documentation", "subsystems", "product_outputs", "graph")
 
-# Имена разделов, которыми оперирует проверка полноты (правка 1.2).
+# Имена разделов, которыми оперирует проверка полноты.
 FACT_SECTIONS = FACT_TYPES
 
 # Человекочитаемые названия разделов и породившие их инструменты.
@@ -63,7 +65,8 @@ SECTION_LABELS = {
     "datafiles": "структура файлов данных",
     "documentation": "проектная документация",
     "subsystems": "карта подсистем",
-    "product_outputs": "выходные артефакты продукта",    
+    "product_outputs": "выходные артефакты продукта",
+    "graph": "граф связей модулей",
 }
 SECTION_TOOLS = {
     "tree": "list_dir",
@@ -78,6 +81,7 @@ SECTION_TOOLS = {
     "documentation": "read_docs",
     "subsystems": "карта подсистем (отдельный этап)",
     "product_outputs": "заполняется конвейером из профиля продукта",
+    "graph": "строится детерминированно из импортов предскана",
 }
 
 
@@ -90,12 +94,11 @@ def _excluded(p: Path) -> bool:
 
 # ── типизированные факты ─────────────────────────────────────
 
-
 @dataclass
 class ClassFact:
     """
-    Правка 1.1: методы хранятся со признаками, число методов отдельно.
-    Признаки dataclass/enum объясняют отсутствие методов.
+    Методы хранятся со признаками, число методов считается отдельно.
+    Признаки dataclass/enum объясняют отсутствие методов, а не выглядят дефектом.
     """
     name: str
     bases: List[str] = field(default_factory=list)
@@ -210,7 +213,7 @@ class ModuleFact:
         return len(self.classes)
 
     def composition(self) -> str:
-        """Правка 1.1: однозначная формулировка вместо двусмысленного «функций: N»."""
+        """Однозначная формулировка вместо двусмысленного «функций: N»."""
         return (f"классов {self.classes_count}; "
                 f"функций модуля {self.functions_count}; "
                 f"методов в классах {self.methods_total}")
@@ -281,10 +284,7 @@ class DataFileFacts:
         return out
 
     def masked_keys(self) -> List[str]:
-        """
-        Правка 1.4: маскировка теперь только по явному перечню имён.
-        Метод оставлен для диагностики, а не для сокрытия по подстроке.
-        """
+        """Диагностика: ключи, скрытые по явному перечню из конфигурации."""
         return [f"{i['path']}:{r['key']}"
                 for i in self.files for r in i.get("rows", []) if r.get("masked")]
 
@@ -297,9 +297,9 @@ class DataFileFacts:
 @dataclass
 class DocsFacts:
     """
-    Правка 1.3: проектная документация как источник фактов.
-    Требования к техническим средствам и условиям применения берутся отсюда,
-    а не выводятся из имён файлов и кода.
+    Проектная документация как источник фактов. Требования к техническим
+    средствам и условиям применения берутся отсюда, а не выводятся из имён
+    файлов и кода.
     """
     files: List[Dict[str, Any]] = field(default_factory=list)
     requirements: List[Dict[str, Any]] = field(default_factory=list)
@@ -322,14 +322,39 @@ class DocsFacts:
 @dataclass
 class ProductOutputFacts:
     """
-    Эшелон 2: выходные артефакты продукта — Markdown/DOCX-файлы,
-    манифесты и журналы в var/. Источник — конфигурация профиля,
-    а не анализ кода. Модель видит их в §7 и не выдумывает.
+    Выходные артефакты продукта: Markdown/DOCX-документы, манифесты и журналы
+    в var/. Источник — конфигурация профиля, а не анализ кода: собственные
+    выводы исключены из исследования, другого источника этих имён нет.
     """
     artifacts: List[Dict[str, Any]] = field(default_factory=list)
 
     def has_any(self) -> bool:
         return bool(self.artifacts)
+
+
+@dataclass
+class GraphFacts:
+    """
+    Детерминированный граф связей модулей из ModuleFact.imports.
+
+    edges        — кого импортирует модуль (исходящие, только свои модули);
+    reverse      — кто импортирует модуль (входящие);
+    external     — головы импортов вне репозитория и вне стандартной библиотеки;
+    levels       — длина наибольшей цепочки зависимостей до модуля;
+    core         — модули, достижимые из оркестратора (ядро конвейера);
+    utilities    — модули вне ядра (standalone-утилиты);
+    orchestrator — модуль с максимальной достижимостью.
+    """
+    edges: Dict[str, List[str]] = field(default_factory=dict)
+    reverse: Dict[str, List[str]] = field(default_factory=dict)
+    external: Dict[str, List[str]] = field(default_factory=dict)
+    levels: Dict[str, int] = field(default_factory=dict)
+    core: List[str] = field(default_factory=list)
+    utilities: List[str] = field(default_factory=list)
+    orchestrator: str = ""
+
+    def has_any(self) -> bool:
+        return bool(self.edges)
 
 
 @dataclass
@@ -428,8 +453,141 @@ def check_freshness(dossier: "Dossier", repo_path: Path,
                      newer_files=sorted(newer))
 
 
-# ── досье ────────────────────────────────────────────────────
+# ── граф связей модулей ──────────────────────────────────────
 
+def _import_head(imp: str) -> str:
+    """
+    Голова dotted-имени из строки импорта предскана.
+    Форматы analyze_source: «os.path» либо «from dossier import X, Y».
+    Regex по всей строке давал ложные головы («from», «import», имена символов).
+    """
+    s = (imp or "").strip()
+    if s.startswith("from "):
+        parts = s[5:].split()
+        if not parts or parts[0] == "import":
+            return ""
+        return parts[0].split(".")[0]
+    return s.split(".")[0].strip()
+
+
+def module_graph(dossier: "Dossier") -> Dict[str, Set[str]]:
+    """Граф зависимостей между изученными модулями по их импортам."""
+    known = set(dossier.modules)
+    stems = {Path(m).stem: m for m in known}
+    graph: Dict[str, Set[str]] = {m: set() for m in known}
+    for path, mod in dossier.modules.items():
+        for imp in mod.imports:
+            target = stems.get(_import_head(imp))
+            if target and target != path:
+                graph[path].add(target)
+    return graph
+
+
+def dependency_levels(graph: Dict[str, Set[str]]) -> Dict[str, int]:
+    """Уровень модуля = длина наибольшей цепочки зависимостей до него."""
+    depth: Dict[str, int] = {}
+    visiting: Set[str] = set()
+
+    def visit(node: str) -> int:
+        if node in depth:
+            return depth[node]
+        if node in visiting:
+            return 0
+        visiting.add(node)
+        deps = graph.get(node, set())
+        value = 0 if not deps else 1 + max(visit(d) for d in sorted(deps))
+        visiting.discard(node)
+        depth[node] = value
+        return value
+
+    for node in sorted(graph):
+        visit(node)
+    return depth
+
+
+def _reachable(graph: Dict[str, Set[str]], start: str) -> Set[str]:
+    """Модули, достижимые из start по рёбрам импортов (без самого start)."""
+    seen: Set[str] = set()
+    stack = [start]
+    while stack:
+        cur = stack.pop()
+        for nxt in graph.get(cur, set()):
+            if nxt not in seen:
+                seen.add(nxt)
+                stack.append(nxt)
+    return seen
+
+
+def build_graph_facts(dossier: "Dossier") -> GraphFacts:
+    """
+    Заполняет граф целиком. Вызывается в конце предскана, при ингесте
+    наблюдения inspect_interfaces и при загрузке старого досье.
+
+    Оркестратор выбирается по достижимости; при равной достижимости — тот,
+    кого меньше импортируют. Если interfaces уже собраны, кандидатами
+    берутся только модули с __main__-guard.
+    """
+    graph = module_graph(dossier)
+    if not graph:
+        return GraphFacts()
+
+    reverse: Dict[str, Set[str]] = {m: set() for m in graph}
+    for src, deps in graph.items():
+        for dst in deps:
+            reverse.setdefault(dst, set()).add(src)
+
+    stems = {Path(m).stem for m in graph}
+    stdlib = set(getattr(sys, "stdlib_module_names", ())) | {"__future__"}
+    external: Dict[str, List[str]] = {}
+    for path, mod in dossier.modules.items():
+        heads = {_import_head(i) for i in mod.imports}
+        heads = {h for h in heads if h and h not in stems and h not in stdlib}
+        if heads:
+            external[path] = sorted(heads)
+
+    guards = {e.get("path") for e in dossier.interfaces.entries
+              if e.get("kind") == "guard" and e.get("path") in graph}
+    candidates = sorted(guards) if guards else sorted(graph)
+    best, best_key = "", None
+    for m in candidates:
+        key = (-len(_reachable(graph, m)), len(reverse.get(m, ())), m)
+        if best_key is None or key < best_key:
+            best, best_key = m, key
+
+    core = _reachable(graph, best) if best else set()
+    return GraphFacts(
+        edges={m: sorted(d) for m, d in sorted(graph.items())},
+        reverse={m: sorted(s) for m, s in sorted(reverse.items())},
+        external=external,
+        levels=dependency_levels(graph),
+        core=sorted(core),
+        utilities=sorted(m for m in graph if m != best and m not in core),
+        orchestrator=best)
+
+
+def aggregate_subsystem_links(subs: List["Subsystem"], gf: GraphFacts) -> None:
+    """
+    Связи подсистем считает система, а не модель.
+
+    Направление — объединение исходящих и входящих рёбер: «взаимодействует с»
+    симметрично. Только исходящие оставили бы llm.py, tools.py, md_to_docx.py
+    без связей: их импортируют, а не они импортируют.
+
+    Вызывается из subsystems.py для ЛЮБОЙ принятой карты (llm и fallback),
+    поэтому связи воспроизводимы между прогонами.
+    """
+    owner = {m: s.id for s in subs for m in s.modules}
+    for s in subs:
+        targets: Set[str] = set()
+        for m in s.modules:
+            for other in list(gf.edges.get(m, ())) + list(gf.reverse.get(m, ())):
+                sid = owner.get(other)
+                if sid and sid != s.id:
+                    targets.add(sid)
+        s.links = sorted(targets)
+
+
+# ── досье ────────────────────────────────────────────────────
 
 @dataclass
 class Dossier:
@@ -446,6 +604,7 @@ class Dossier:
     documentation: DocsFacts = field(default_factory=DocsFacts)
     subsystems: SubsystemMap = field(default_factory=SubsystemMap)
     product_outputs: ProductOutputFacts = field(default_factory=ProductOutputFacts)
+    graph: GraphFacts = field(default_factory=GraphFacts)
     files_seen: Set[str] = field(default_factory=set)
     tool_calls: int = 0
     notes: List[str] = field(default_factory=list)
@@ -474,6 +633,7 @@ class Dossier:
             "docs": len(self.documentation.files),
             "doc_requirements": len(self.documentation.requirements),
             "subsystems": len(self.subsystems.subsystems),
+            "graph_edges": sum(len(v) for v in self.graph.edges.values()),
             "tool_calls": self.tool_calls,
         }
 
@@ -490,8 +650,9 @@ class Dossier:
 
     def fill_product_outputs(self, profile, work_dir: Path) -> None:
         """
-        Эшелон 2: детерминированное заполнение перечня выходных артефактов
-        из профиля продукта. Вызывается в main.py после создания досье.
+        Детерминированный перечень выходных артефактов из профиля продукта.
+        Вызывается в main.py после создания досье: это метаданные продукта,
+        известные из конфигурации, а не результат анализа кода.
         """
         arts: List[Dict[str, Any]] = []
         out_file = getattr(profile, "output_file", "") or ""
@@ -515,7 +676,7 @@ class Dossier:
                          "description": desc})
         self.product_outputs = ProductOutputFacts(artifacts=arts)
 
-    # ── полнота (правка 1.2) ─────────────────────────────────
+    # ── полнота ──────────────────────────────────────────────
 
     def has_facts(self, kind: str) -> bool:
         """Есть ли в разделе хоть что-то. Пустота означает «не собиралось»."""
@@ -546,7 +707,9 @@ class Dossier:
         if kind == "subsystems":
             return bool(self.subsystems.subsystems)
         if kind == "product_outputs":
-            return self.product_outputs.has_any()            
+            return self.product_outputs.has_any()
+        if kind == "graph":
+            return self.graph.has_any()
         return False
 
     def missing(self, required: Iterable[str]) -> List[str]:
@@ -624,7 +787,7 @@ class Dossier:
         return "\n".join(lines)
 
     def all_classes(self) -> List[Dict[str, Any]]:
-        """Правка 1.1: методы и признаки доступны потребителям диаграмм и таблиц."""
+        """Методы и признаки доступны потребителям диаграмм и таблиц."""
         out = []
         for mod in self.modules.values():
             for c in mod.classes:
@@ -645,7 +808,6 @@ class Dossier:
         orient = self.orientation(min(orientation_chars, max(60, max_chars // 4)))
         focus = {f.replace("\\", "/") for f in (focus_files or [])}
         coverage = self._coverage_note(focus)
-        # Правка 1.2: пробелы по запрошенным разделам объявляются явно
         gaps = self.completeness_note(valid)
         head_blocks = [b for b in (orient, coverage, gaps) if b]
 
@@ -703,7 +865,9 @@ class Dossier:
         if need == "subsystems":
             return self._render_subsystems(budget)
         if need == "product_outputs":
-            return self._render_product_outputs(budget)            
+            return self._render_product_outputs(budget)
+        if need == "graph":
+            return self._render_graph(budget)
         return ""
 
     def _render_product_outputs(self, budget: int) -> str:
@@ -729,6 +893,40 @@ class Dossier:
                 ln += f" — {desc}"
             if not add(ln):
                 break
+        return "\n".join(lines)
+
+    def _render_graph(self, budget: int) -> str:
+        gf = self.graph
+        if not gf.has_any():
+            return ""
+        lines, used = ["ГРАФ СВЯЗЕЙ МОДУЛЕЙ (детерминированно, из импортов):"], 52
+
+        def add(ln: str) -> bool:
+            nonlocal used
+            if used + len(ln) > budget:
+                return False
+            lines.append(ln)
+            used += len(ln)
+            return True
+
+        if gf.orchestrator:
+            add(f"Главный модуль (максимальная достижимость): {gf.orchestrator}")
+            add(f"Ядро конвейера ({len(gf.core) + 1}): "
+                + ", ".join([gf.orchestrator] + gf.core))
+        if gf.utilities:
+            add("Вне ядра, standalone-утилиты: " + ", ".join(gf.utilities))
+        add("Рёбра «модуль → кого импортирует»:")
+        for m in sorted(gf.edges, key=lambda x: (x in gf.utilities, x)):
+            deps = gf.edges.get(m) or []
+            if deps and not add(f"- {m} → {', '.join(deps)}"):
+                break
+        if gf.external:
+            add("Внешние библиотеки по модулям:")
+            for m in sorted(gf.external):
+                if not add(f"- {m}: {', '.join(gf.external[m][:12])}"):
+                    break
+        add("Правило: состав ядра и связи определены системой по импортам; "
+            "не изобретай взаимодействия, которых нет в рёбрах.")
         return "\n".join(lines)
 
     def _render_tree(self, budget: int) -> str:
@@ -757,7 +955,6 @@ class Dossier:
         overview_budget = max(1, budget // 2)
         shown = 0
         for m in by_size:
-            # Правка 1.1: однозначная метрика вместо «функций N»
             ln = f"- {m.path}: {m.loc} строк, {m.composition()}"
             if used + len(ln) > overview_budget and shown:
                 out.append(f"- … и ещё {len(by_size) - shown} модулей")
@@ -922,7 +1119,7 @@ class Dossier:
             used += len(ln)
         return "\n".join(lines)
 
-    # ── рендереры этапов 10 и 10a ────────────────────────────
+    # ── рендереры структурированных фактов ───────────────────
 
     def _render_interfaces(self, budget: int) -> str:
         f = self.interfaces
@@ -938,10 +1135,14 @@ class Dossier:
             used += len(ln)
             return True
 
-        # Эшелон 2: primary-точки сначала
-        sorted_entries = sorted(f.entries, key=lambda e: (0 if e.get("primary") else 1))
+        # Главная точка входа первой, утилиты помечены: ранг проставлен
+        # по графу при ингесте наблюдения, модель его не выбирает.
+        sorted_entries = sorted(f.entries, key=lambda e: (
+            0 if e.get("primary") else (2 if e.get("utility") else 1),
+            e.get("path", ""), e.get("line", 0)))
         for e in sorted_entries:
-            mark = " (ГЛАВНАЯ ТОЧКА ВХОДА)" if e.get("primary") else ""
+            mark = (" (ГЛАВНАЯ ТОЧКА ВХОДА)" if e.get("primary")
+                    else (" (вспомогательная утилита)" if e.get("utility") else ""))
             if e.get("kind") == "guard":
                 calls = ", ".join(e.get("calls", [])) or "—"
                 if not add(f"- {e['path']}:{e['line']}{mark} — блок запуска; вызывает: {calls}"):
@@ -959,7 +1160,10 @@ class Dossier:
                 break
         if f.cli:
             add(f"Аргументы командной строки ({len(f.cli)}):")
-            for a in f.cli:
+            ordered_cli = sorted(f.cli, key=lambda a: (
+                0 if a.get("primary") else (2 if a.get("utility") else 1),
+                a.get("path", ""), a.get("line", 0)))
+            for a in ordered_cli:
                 flags = ", ".join(a["flags"])
                 extra = []
                 if a.get("default") is not None:
@@ -968,7 +1172,8 @@ class Dossier:
                     extra.append("обязательный")
                 if a.get("help"):
                     extra.append(a["help"])
-                ln = f"- {flags}" + (" — " + "; ".join(extra) if extra else "")
+                owner = f"[{a['path']}] " if a.get("path") else ""
+                ln = f"- {owner}{flags}" + (" — " + "; ".join(extra) if extra else "")
                 if not add(ln):
                     break
         return "\n".join(lines)
@@ -1057,9 +1262,9 @@ class Dossier:
 
     def _render_datafiles(self, budget: int) -> str:
         """
-        Правка 1.4: значения показываются; пометка о сокрытии убрана.
-        Н7: равномерное покрытие файлов — чередование по кругу, чтобы каждый
-        файл получил долю бюджета, а не первый съел его целиком.
+        Значения показываются полностью. Равномерное покрытие файлов:
+        чередование по кругу, чтобы каждый файл получил долю бюджета,
+        а не первый съел его целиком.
         """
         if not self.datafiles.files:
             return ""
@@ -1073,7 +1278,6 @@ class Dossier:
             used += len(ln)
             return True
 
-        # Заголовки всех файлов
         for info in self.datafiles.files:
             total = info.get("total_rows") or len(info.get("rows", []))
             if not add(f"\n{info['path']} — {info['format']}, параметров {total}"):
@@ -1081,7 +1285,6 @@ class Dossier:
             if info.get("error") and not add(f"  разбор: {info['error']}"):
                 break
 
-        # Равномерное чередование строк по файлам
         file_rows = [(info, list(info.get("rows", []))) for info in self.datafiles.files]
         indices = {i: 0 for i in range(len(file_rows))}
         while used < budget:
@@ -1104,8 +1307,8 @@ class Dossier:
 
     def _render_documentation(self, budget: int) -> str:
         """
-        Правка 1.3: требования из документации идут ПЕРВЫМИ — они невыводимы
-        из кода и потому наиболее ценны для разделов о технических средствах.
+        Требования из документации идут ПЕРВЫМИ: они невыводимы из кода
+        и потому наиболее ценны для разделов о технических средствах.
         """
         f = self.documentation
         if not (f.files or f.requirements):
@@ -1200,7 +1403,8 @@ class Dossier:
             "documentation": vars(self.documentation),
             "files_seen": sorted(self.files_seen),
             "subsystems": self.subsystems.to_dict(),
-            "product_outputs": vars(self.product_outputs),            
+            "product_outputs": vars(self.product_outputs),
+            "graph": vars(self.graph),
             "tool_calls": self.tool_calls, "notes": self.notes,
         }
 
@@ -1234,13 +1438,16 @@ class Dossier:
         obj.tool_calls = d.get("tool_calls", 0)
         obj.notes = d.get("notes", [])
         obj.product_outputs = ProductOutputFacts(
-            **d.get("product_outputs", {"artifacts": []}))        
+            **d.get("product_outputs", {"artifacts": []}))
         obj.subsystems = SubsystemMap.from_dict(d.get("subsystems", {}))
+        obj.graph = GraphFacts(**d.get("graph", {}))
+        # Досье, собранное до появления графа, пересобирает его из импортов.
+        if not obj.graph.has_any() and obj.modules:
+            obj.graph = build_graph_facts(obj)
         return obj
 
 
 # ── сборщик досье ────────────────────────────────────────────
-
 
 class DossierBuilder:
     def __init__(self, repo_path: str = ".", max_excerpt_chars: int = 4000):
@@ -1285,8 +1492,21 @@ class DossierBuilder:
             d.excerpts.append(Excerpt(path=path, start=start, end=end, text=text))
 
         elif kind == "interfaces":
+            entries = data.get("entries", [])
+            cli = data.get("cli", [])
+            # Граф пересобирается: теперь известны guard-модули, оркестратор
+            # уточняется по ним. Ранг точки входа считает система — единственный
+            # источник истины здесь, инструмент и таблицы его не выбирают.
+            d.graph = build_graph_facts(d)
+            gf = d.graph
+            if gf.orchestrator:
+                core = set(gf.core) | {gf.orchestrator}
+                for rec in entries + cli:
+                    p = rec.get("path", "")
+                    rec["primary"] = (p == gf.orchestrator)
+                    rec["utility"] = (p not in core)
             d.interfaces = InterfaceFacts(
-                entries=data.get("entries", []), cli=data.get("cli", []),
+                entries=entries, cli=cli,
                 manifests=data.get("manifests", []),
                 containers=data.get("containers", []))
 
@@ -1311,7 +1531,6 @@ class DossierBuilder:
             d.files_seen.update(i["path"] for i in data.get("files", []))
 
         elif kind == "documentation":
-            # Правка 1.3: документация становится источником фактов
             d.documentation = DocsFacts(
                 files=data.get("files", []),
                 requirements=data.get("requirements", []),
@@ -1324,7 +1543,7 @@ class DossierBuilder:
                                                text=h["text"], pattern=data["pattern"]))
 
     def _add_module(self, data: Dict[str, Any]) -> None:
-        """Правка 1.1: методы и признаки сохраняются, а не отбрасываются."""
+        """Методы и признаки сохраняются, а не отбрасываются."""
         d = self.dossier
         classes = [ClassFact.from_dict(c) for c in data.get("classes", [])]
         functions = [FunctionFact.from_dict(f) for f in data.get("functions", [])]
@@ -1345,13 +1564,16 @@ class DossierBuilder:
         Обход AST всех Python-модулей БЕЗ вызова LLM.
 
         analyze_python детерминирован: решение модели для него не нужно.
-        Предскан освобождает 19–22 шага из 35, которые агент тратил на
-        инвентаризацию, и отдаёт их чтению кода и документации.
+        Предскан освобождает шаги, которые агент тратил на инвентаризацию,
+        и отдаёт их чтению кода и документации.
+
+        После обхода строится граф связей: он доступен и инвентарю агента,
+        и построителю карты подсистем, и таблицам.
 
         Возвращает сводку: число модулей, ошибок разбора, перечень сигнатур
         вызовов для регистрации в agent.previous_calls.
         """
-        from tools import analyze_source          # доступно после правок tools.py
+        from tools import analyze_source
 
         root = Path(repo_path or self.dossier.repo_path).resolve()
         skip_names = {str(x).replace("\\", "/") for x in (exclude or [])}
@@ -1387,14 +1609,20 @@ class DossierBuilder:
             signatures.append("analyze_python:" +
                               json.dumps({"path": rel}, sort_keys=True,
                                          ensure_ascii=False))
+        self.dossier.graph = build_graph_facts(self.dossier)
         return {"scanned": scanned, "failed": failed, "signatures": signatures}
 
     def inventory_summary(self, max_chars: int = 2000) -> str:
         """
         Компактная сводка предскана для истории агента — вместо десятков
         отдельных наблюдений. Полные факты уже в досье и дойдут до секций оттуда.
+
+        Ядро конвейера идёт первым, standalone-утилиты помечены: чтения агента
+        направляются в ядро, а не в main() вспомогательных CLI.
         """
-        mods = sorted(self.dossier.modules.values(), key=lambda m: -m.loc)
+        gf = self.dossier.graph
+        mods = sorted(self.dossier.modules.values(),
+                      key=lambda m: (m.path in gf.utilities, -m.loc))
         if not mods:
             return ""
         head = ("ИНВЕНТАРЬ МОДУЛЕЙ (детерминированный AST-обход, вызывать "
@@ -1409,7 +1637,8 @@ class DossierBuilder:
                 anchor = f"; {nm} @L{ln_no}"
             elif m.functions and m.functions[0].line:
                 anchor = f"; def {m.functions[0].name} @L{m.functions[0].line}"
-            ln = f"- {m.path}: {m.loc} строк, {m.composition()}{anchor}"
+            mark = " [утилита вне ядра]" if m.path in gf.utilities else ""
+            ln = f"- {m.path}: {m.loc} строк, {m.composition()}{anchor}{mark}"
 
             if used + len(ln) > max_chars:
                 lines.append("- … и ещё модулей (полные факты в досье)")
@@ -1419,7 +1648,7 @@ class DossierBuilder:
 
         lines.append("Дальше читай конкретные участки кода (read_file с start_line/end_line) "
                      "и проектную документацию (read_docs).")
-                     
+
         return "\n".join(lines)
 
     def build(self) -> Dossier:

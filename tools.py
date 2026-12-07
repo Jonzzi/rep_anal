@@ -1,54 +1,43 @@
 """
-tools.py — read-only инструменты репозитория (этап 2 + правки уровня 1).
+tools.py — read-only инструменты репозитория.
 
 Каждый инструмент возвращает человекочитаемый текст для агента
 и машиночитаемый хвост "@@JSON@@{...}" для детерминированного досье.
 WriteFileTool отсутствует: запись файлов — ответственность Python-конвейера.
 
-ПРАВКИ УРОВНЯ 1 — качество свидетельств:
-  1.1 AnalyzePythonTool: исправлен приоритет операций (методы терялись у классов
-      с базовыми классами); метрика названа однозначно — «Функции уровня модуля»
-      и отдельная строка «Методов в классах»; признаки dataclass/enum объясняют
-      отсутствие методов. Логика разбора вынесена в analyze_source() для
-      детерминированного предскана без вызова LLM.
-  1.3 Каталог 'docs' НЕ исключён целиком: проектная документация видна.
-      ReadDocsTool читает .md/.rst/.txt как ИСТОЧНИК ФАКТОВ и извлекает
-      утверждения о требованиях (ядра, память, ОС, МРД, порты, интеграции).
-  1.4 Маскировка значений снята. Прежняя проверка по подстроке ('token', 'auth')
-      скрывала max_tokens, show_tokens, reserve_tokens, chars_per_token —
-      именно бюджеты, которые документация обязывает описывать. Значения
-      показываются как есть; короткие списки скаляров — перечислением.
-      Опциональный ТОЧНЫЙ перечень маскировки задаётся set_mask_keys().
+Слой инструментов — нижний: dossier импортирует tools, обратно нельзя.
+Поэтому инструменты НЕ строят граф связей и НЕ выбирают главную точку входа.
+Ранг (primary/utility) проставляет dossier при ингесте наблюдения по графу
+импортов; якорный CORE_MODULES здесь — резерв на случай пустого графа.
 
-СВЕДЕНИЕ РАЗЪЕЗДОВ:
-  Б1 Исключения применяются ПО ОТНОСИТЕЛЬНОМУ ПУТУ, а не по базовому имени.
-     EXCLUDE_PATHS пуст по умолчанию и заполняется только через
-     register_exclude_path() из main.py после создания собственных выводов.
-     Корневой README.md внешнего репозитория остаётся видимым.
-     Сигнатура is_excluded(p) сохранена — её вызывает dossier.py.
-  Б4 Из фактов исключены наши собственные инструкции и артефакты:
-     каталог prompts/ (инструкции модели, не документация проекта),
-     служебные заметки (next.md), отладочные отчёты (server_report.json),
-     файлы блокировок зависимостей. Иначе они вытесняют настоящие документы
-     и настоящую конфигурацию из лимитов.
-  Объединение read_file и read_file_range: агент (LLM) путал два инструмента,
-     вызывая read_file с параметрами start_line/end_line и получая TypeError.
-     Теперь единый инструмент read_file принимает опциональные параметры
-     диапазона. Если они указаны — читается диапазон с нумерацией строк;
-     если нет — файл целиком с обрезкой. Это устраняет 18+ ошибок на прогон.
+Разбор кода:
+  analyze_source() вынесена из инструмента, чтобы предскан репозитория
+  использовал ту же логику без вызова LLM. Методы классов считаются отдельно
+  от функций уровня модуля; признаки dataclass/enum объясняют отсутствие
+  методов и снимают ложный вывод «незавершённая реализация».
 
-ЭШЕЛОН 1 — детерминированные экстракторы (чинит битые факты, которые модель
-исправить не может):
-  - REQUIREMENT_PATTERNS: короткие keyword-regex без окон [^.。\n]*,
-    которые рвали версии (22.04) и имена файлов (config.yaml). Границы
-    предложения определяются отдельно в _requirements().
-  - Категории memory/disk приоритетны: «50 МБ для зависимостей» больше
-    не попадает в «Оперативная память».
-  - Markdown-акценты (**/* /`) и маркеры списков чистятся из текста требований.
-  - Сетевой детектор исключает regex-методы (.sub/.match/.search/.compile)
-    и настройки (Timeout/Limits) из сетевых обращений.
-  - Захват целей I/O фильтрует мусор: имена переменных, пунктуацию,
-    пустые цели.
+Исключения:
+  применяются ПО ОТНОСИТЕЛЬНОМУ ПУТИ, а не по базовому имени. EXCLUDE_PATHS
+  пуст по умолчанию и заполняется через register_exclude_path() из main.py
+  фактическими путями собственных выводов. Корневой README.md анализируемого
+  репозитория остаётся видимым; каталог docs не исключён целиком — там лежит
+  проектная документация. Из фактов исключены инструкции модели (prompts/),
+  служебные заметки, отладочные отчёты и файлы блокировок.
+
+Качество свидетельств:
+  - требования из документации categorизируются по ключевым словам, границы
+    предложения определяются отдельно: точки в версиях (22.04) и именах
+    файлов (config.yaml) не рвут формулировку;
+  - одно требование — одна категория, disk приоритетнее memory;
+  - markdown-акценты и маркеры списков чистятся из текста требований;
+  - сетевой детектор исключает regex-методы и настройки (Timeout/Limits);
+  - операции I/O учитываются только для вызовов из READ_FUNCS/WRITE_FUNCS,
+    цели фильтруются от имён переменных, пунктуации и разметки консоли;
+  - значения конфигурации показываются как есть; маскировка возможна только
+    по явному перечню имён через set_mask_keys().
+
+Предупреждение о большом чтении выполняется в agent.py (_warn_large_read)
+до вызова инструмента — здесь его нет намеренно.
 """
 from __future__ import annotations
 
@@ -67,22 +56,19 @@ SKIP_DIRS = {".git", "__pycache__", ".venv", "venv", "node_modules",
              "site-packages", "dist", "build", ".tox", ".eggs",
              ".old", "old", "archive", "deprecated", "legacy"}
 
-# Б1: исключения ПО ПУТУ (относительно корня репозитория), а не по имени.
-# Пусто по умолчанию: заполняется из main.py через register_exclude_path()
-# фактическими путями собственных выводов, например "docs/README.md".
-# Корневой README.md анализируемого репозитория остаётся видимым.
+# Исключения ПО ПУТУ (относительно корня репозитория), а не по имени.
+# Пусто по умолчанию: заполняется из main.py через register_exclude_path().
 EXCLUDE_PATHS: Set[str] = set()
 
-# Совместимость: старое имя EXCLUDE_FILES теперь алиас на EXCLUDE_PATHS.
-# Код, использующий EXCLUDE_FILES, продолжит работать.
+# Совместимость: старое имя EXCLUDE_FILES — алиас на EXCLUDE_PATHS.
 EXCLUDE_FILES = EXCLUDE_PATHS
 
-# Б4: каталоги с инструкциями модели и тестами — не документация проекта.
+# Каталоги с инструкциями модели и тестами — не документация проекта.
 DOC_SKIP_DIRS = {"prompts", "tests", "test", "examples", "samples"}
-# Б4: служебные заметки и манифесты, не являющиеся документацией.
+# Служебные заметки и манифесты, не являющиеся документацией.
 DOC_SKIP_FILES = {"next.md", "todo.md", "changelog.md", "requirements.txt",
                   "requirements-dev.txt", "requirements_dev.txt"}
-# Б4: отладочные артефакты и файлы блокировок — не конфигурация проекта.
+# Отладочные артефакты и файлы блокировок — не конфигурация проекта.
 ARTIFACT_FILES = {"server_report.json", "package-lock.json", "poetry.lock",
                   "Pipfile.lock", "yarn.lock", "composer.lock"}
 
@@ -90,14 +76,16 @@ ARTIFACT_FILES = {"server_report.json", "package-lock.json", "poetry.lock",
 DATACLASS_DECORATORS = ("dataclass", "dataclasses.dataclass")
 ENUM_BASE_NAMES = ("Enum", "IntEnum", "StrEnum", "Flag", "IntFlag")
 
-# Эшелон 2: модули, импорты которых определяют главный оркестратор.
-# Если .py-файл содержит __main__-guard И импортирует хотя бы один якорь,
-# это главная точка входа продукта; остальные — вспомогательные CLI-утилиты.
+# Резервный признак главной точки входа: модуль с __main__-guard, импортирующий
+# хотя бы один якорь ядра. Основной критерий — достижимость по графу импортов,
+# его применяет dossier при ингесте наблюдения и перезаписывает эти значения.
 CORE_MODULES = {"agent", "planner", "builder", "assembler", "dossier"}
+
 
 def attach_data(text: str, data: Dict[str, Any]) -> str:
     """Прикрепляет структурированные данные к тексту наблюдения."""
     return text + JSON_MARKER + json.dumps(data, ensure_ascii=False)
+
 
 def split_observation(obs: str) -> tuple[str, Optional[Dict]]:
     """Разделяет наблюдение на текст и данные."""
@@ -109,19 +97,22 @@ def split_observation(obs: str) -> tuple[str, Optional[Dict]]:
             return text, None
     return obs, None
 
+
 def _norm(path: Any) -> str:
     return str(path).replace("\\", "/").strip().lstrip("./")
 
+
 def register_exclude_path(rel_path: str) -> None:
     """
-    Б1: регистрация собственного вывода по относительному пути.
+    Регистрация собственного вывода по относительному пути.
     Вызывается из main.py: register_exclude_path("docs/README.md").
-    Голое имя файла НЕ принимается — иначе исключение снова станет глобальным
+    Голое имя файла НЕ принимается — иначе исключение станет глобальным
     и убьёт README.md любого анализируемого репозитория.
     """
     p = _norm(rel_path)
     if p and "/" in p:
         EXCLUDE_PATHS.add(p)
+
 
 def is_excluded(p: Path) -> bool:
     """
@@ -139,9 +130,11 @@ def is_excluded(p: Path) -> bool:
         return True
     return any(norm.endswith("/" + ex) for ex in EXCLUDE_PATHS)
 
+
 def is_artifact(p: Path) -> bool:
-    """Б4: отладочные отчёты и файлы блокировок."""
+    """Отладочные отчёты и файлы блокировок."""
     return p.name in ARTIFACT_FILES
+
 
 class Tool:
     name = "tool"
@@ -156,7 +149,7 @@ class Tool:
 
     def set_mask_keys(self, keys: Optional[List[str]]) -> None:
         """
-        Правка 1.4: ТОЧНЫЙ перечень имён параметров, значения которых скрывать.
+        ТОЧНЫЙ перечень имён параметров, значения которых скрывать.
         Умолчание — пусто, то есть не скрывать ничего. Сравнение точное,
         по последнему сегменту пути параметра, без подстрок.
         """
@@ -181,6 +174,7 @@ class Tool:
     async def execute(self, **kwargs) -> str:
         raise NotImplementedError
 
+
 # ── навигация ────────────────────────────────────────────────
 
 class ListDirTool(Tool):
@@ -203,19 +197,20 @@ class ListDirTool(Tool):
         return attach_data(f"Содержимое {rel}:\n" + "\n".join(lines),
                            {"kind": "list_dir", "path": rel, "entries": entries})
 
+
 class ReadFileTool(Tool):
     """
-    Единый инструмент чтения файлов. Объединяет прежние read_file и read_file_range.
+    Единый инструмент чтения файлов.
 
     - Без start_line/end_line: читает файл целиком (обрезается при большом размере).
     - С start_line и/или end_line: читает диапазон строк с нумерацией.
 
-    Это устраняет путаницу у LLM, которая вызывала read_file с параметрами
-    диапазона и получала TypeError, тратя 18+ шагов на прогон.
+    Разделение на два инструмента приводило к тому, что модель вызывала
+    read_file с параметрами диапазона и получала TypeError, тратя шаги.
     """
     name = "read_file"
     description = ("Читает файл целиком или диапазон строк с нумерацией. "
-                   "Args: path (str), start_line (int, optional), end_line ( int, optional). "
+                   "Args: path (str), start_line (int, optional), end_line (int, optional). "
                    "Без start_line/end_line читает весь файл (обрезается при >8000 симв.). "
                    "С ними — читает указанный диапазон строк.")
     MAX_CHARS = 8000
@@ -227,7 +222,7 @@ class ReadFileTool(Tool):
         if not p.is_file():
             return f"❌ Файл не найден: {path}"
 
-        # ── Режим диапазона (прежний read_file_range) ────────
+        # ── режим диапазона ──────────────────────────────────
         if start_line is not None or end_line is not None:
             lines = self._read(p).splitlines()
             total = len(lines)
@@ -243,7 +238,7 @@ class ReadFileTool(Tool):
                                 "start": s, "end": e, "total": total,
                                 "content": body})
 
-        # ── Режим полного файла (прежний read_file) ──────────
+        # ── режим полного файла ──────────────────────────────
         content = self._read(p)
         shown = content[:self.MAX_CHARS]
         note = (f"\n\n... [обрезано, всего {len(content)} символов]"
@@ -251,6 +246,7 @@ class ReadFileTool(Tool):
         return attach_data(shown + note,
                            {"kind": "read_file", "path": self._rel(p),
                             "lines": len(content.splitlines()), "content": shown})
+
 
 class GrepTool(Tool):
     name = "grep"
@@ -285,6 +281,7 @@ class GrepTool(Tool):
         return attach_data("Найдено:" + "\n".join(out),
                            {"kind": "grep", "pattern": pattern, "hits": hits})
 
+
 # ── анализ кода ──────────────────────────────────────────────
 
 def _ast_name(node) -> str:
@@ -298,6 +295,7 @@ def _ast_name(node) -> str:
         return _ast_name(node.func)
     return "?"
 
+
 def _ast_args(node) -> str:
     out = []
     for a in node.args.args:
@@ -308,14 +306,16 @@ def _ast_args(node) -> str:
         out.append("**" + node.args.kwarg.arg)
     return ", ".join(out)
 
+
 def analyze_source(src: str, rel: str) -> Dict[str, Any]:
     """
     Детерминированный разбор Python-модуля. Вынесено из инструмента, чтобы
     предварительный обход репозитория использовал ту же логику без вызова LLM.
 
-    Правка 1.1: методы собираются со признаками, считается methods_total,
-    класс помечается как dataclass/enum — это объясняет отсутствие методов
-    и снимает ложный вывод «незавершённая реализация».
+    Методы собираются со признаками, считается methods_total, класс помечается
+    как dataclass/enum. Импорты сохраняются в двух формах: «os.path» для
+    ast.Import и «from dossier import X, Y» для ast.ImportFrom — по ним
+    dossier строит граф связей.
     """
     tree = ast.parse(src)
     classes: List[Dict[str, Any]] = []
@@ -385,6 +385,7 @@ def analyze_source(src: str, rel: str) -> Dict[str, Any]:
         "methods_total": sum(c["methods_count"] for c in classes),
     }
 
+
 class AnalyzePythonTool(Tool):
     name = "analyze_python"
     description = ("AST-структура Python-файла: классы с методами, функции уровня "
@@ -409,7 +410,6 @@ class AnalyzePythonTool(Tool):
         parts = [f"📄 {f['path']} ({f['loc']} строк)"]
         if f["doc"]:
             parts.append(f"Описание: {f['doc']}")
-        # Правка 1.1: однозначная сводка вместо двусмысленного «функций: N»
         parts.append(
             f"Состав: классов {f['classes_count']}; "
             f"функций уровня модуля {f['functions_count']}; "
@@ -426,8 +426,8 @@ class AnalyzePythonTool(Tool):
 
     def _class_line(self, c: Dict[str, Any]) -> str:
         """
-        Правка 1.1: скобки вокруг условного выражения обязательны —
-        без них '+' связывал сильнее, и методы терялись у классов с базами.
+        Скобки вокруг условного выражения обязательны: без них '+' связывал
+        сильнее, и методы терялись у классов с базовыми классами.
         """
         head = f"{c['name']}({', '.join(c['bases'])})" if c["bases"] else c["name"]
         marks = []
@@ -459,6 +459,7 @@ class AnalyzePythonTool(Tool):
         if len(items) > self.MAX_ITEMS:
             lines.append(f"  ... и ещё {len(items) - self.MAX_ITEMS}")
         return "\n".join(lines)
+
 
 # ── зависимости ──────────────────────────────────────────────
 
@@ -548,6 +549,7 @@ class DetectDependenciesTool(Tool):
                     deps.append(pkg.strip() + ver.strip().strip('"\''))
         return deps
 
+
 # ── общие помощники разбора AST ──────────────────────────────
 
 DATA_SUFFIXES = {".yaml", ".yml", ".json", ".toml", ".ini", ".cfg", ".csv",
@@ -555,10 +557,12 @@ DATA_SUFFIXES = {".yaml", ".yml", ".json", ".toml", ".ini", ".cfg", ".csv",
 SKIP_FILE_SUFFIXES = {".pyc", ".pyo", ".so", ".dll", ".exe", ".bin", ".png",
                       ".jpg", ".jpeg", ".gif", ".pdf", ".zip", ".gz", ".whl"}
 
+
 def _walk_calls(tree: ast.AST):
     for node in ast.walk(tree):
         if isinstance(node, ast.Call):
             yield node
+
 
 def _call_name(node: ast.Call) -> str:
     f = node.func
@@ -575,10 +579,12 @@ def _call_name(node: ast.Call) -> str:
         return ".".join(reversed(parts))
     return ""
 
+
 def _const_str(node: Optional[ast.AST]) -> Optional[str]:
     if isinstance(node, ast.Constant) and isinstance(node.value, str):
         return node.value
     return None
+
 
 def _kwarg(node: ast.Call, name: str) -> Optional[ast.AST]:
     for kw in node.keywords:
@@ -586,9 +592,16 @@ def _kwarg(node: ast.Call, name: str) -> Optional[ast.AST]:
             return kw.value
     return None
 
-# ── этап 10: интерфейсы, данные, среда ───────────────────────
+
+# ── интерфейсы, данные, среда ────────────────────────────────
 
 class InspectInterfacesTool(Tool):
+    """
+    Точки входа и способ вызова. Признак primary здесь — резервный (якорный):
+    окончательный ранг проставляет dossier по графу импортов при ингесте
+    наблюдения. Владелец аргумента (path) пишется всегда — по нему таблицы
+    группируют аргументы и различают одинаковые флаги разных парсеров.
+    """
     name = "inspect_interfaces"
     description = ("Точки входа и способ вызова: блоки запуска, функции main, "
                    "аргументы командной строки, объявления в манифестах, Dockerfile. "
@@ -609,7 +622,7 @@ class InspectInterfacesTool(Tool):
             except (SyntaxError, UnicodeDecodeError, OSError):
                 continue
 
-            # Эшелон 2: собираем имена импортируемых модулей (головы dotted-имён)
+            # Головы dotted-имён импортов — для резервного признака primary.
             module_imports: Set[str] = set()
             for node in ast.walk(tree):
                 if isinstance(node, ast.Import):
@@ -648,21 +661,25 @@ class InspectInterfacesTool(Tool):
             return attach_data("⚠️ Точки входа и способ вызова не обнаружены",
                                {"kind": "interfaces", "entries": [], "cli": [],
                                 "manifests": [], "containers": []})
+
         out = ["ТОЧКИ ВХОДА И ВЫЗОВ:"]
         if entries:
-            out.append(f"Точки входа ({len(entries)}):")
-            for e in entries[:20]:
+            ordered = sorted(entries, key=self._rank)
+            out.append(f"Точки входа ({len(ordered)}):")
+            for e in ordered[:20]:
+                mark = self._mark(e)
                 if e["kind"] == "guard":
                     calls = ", ".join(e.get("calls", [])) or "—"
-                    out.append(f"  • {e['path']}:{e['line']} — блок запуска; вызывает: {calls}")
+                    out.append(f"  • {e['path']}:{e['line']}{mark} — блок запуска; вызывает: {calls}")
                 else:
                     pref = "async " if e.get("async") else ""
-                    out.append(f"  • {e['path']}:{e['line']} — {pref}{e['name']}()")
-            if len(entries) > 20:
-                out.append(f"  … и ещё {len(entries) - 20}")
+                    out.append(f"  • {e['path']}:{e['line']}{mark} — {pref}{e['name']}()")
+            if len(ordered) > 20:
+                out.append(f"  … и ещё {len(ordered) - 20}")
         if cli:
-            out.append(f"\nАргументы командной строки ({len(cli)}):")
-            for a in cli[:40]:
+            ordered_cli = sorted(cli, key=self._rank)
+            out.append(f"\nАргументы командной строки ({len(ordered_cli)}):")
+            for a in ordered_cli[:40]:
                 flags = ", ".join(a["flags"]) or "—"
                 extra = []
                 if a.get("default") is not None:
@@ -672,9 +689,9 @@ class InspectInterfacesTool(Tool):
                 if a.get("help"):
                     extra.append(a["help"])
                 tail = "; ".join(extra)
-                out.append(f"  • {flags}" + (f" — {tail}" if tail else ""))
-            if len(cli) > 40:
-                out.append(f"  … и ещё {len(cli) - 40}")
+                out.append(f"  • [{a['path']}] {flags}" + (f" — {tail}" if tail else ""))
+            if len(ordered_cli) > 40:
+                out.append(f"  … и ещё {len(ordered_cli) - 40}")
         if manifests:
             out.append("\nОбъявления в манифестах:")
             for m in manifests:
@@ -686,6 +703,20 @@ class InspectInterfacesTool(Tool):
         return attach_data("\n".join(out), {
             "kind": "interfaces", "entries": entries, "cli": cli,
             "manifests": manifests, "containers": containers})
+
+    @staticmethod
+    def _rank(rec: Dict[str, Any]) -> tuple:
+        """Главная точка входа первой, вспомогательные утилиты — последними."""
+        return (0 if rec.get("primary") else (2 if rec.get("utility") else 1),
+                rec.get("path", ""), rec.get("line", 0))
+
+    @staticmethod
+    def _mark(rec: Dict[str, Any]) -> str:
+        if rec.get("primary"):
+            return " [ГЛАВНАЯ ТОЧКА ВХОДА]"
+        if rec.get("utility"):
+            return " [вспомогательная утилита]"
+        return ""
 
     @staticmethod
     def _is_main_guard(test: ast.AST) -> bool:
@@ -752,7 +783,14 @@ class InspectInterfacesTool(Tool):
                             "value": [parts[1][:200]]})
         return out
 
+
 class InspectDataIOTool(Tool):
+    """
+    Входные и выходные данные. Операция учитывается только если вызов входит
+    в READ_FUNCS/WRITE_FUNCS: без этого гейта в таблицу попадали console.print,
+    regex-шаблоны и любые строки с «.» или «/» — сотни мусорных записей.
+    Форматы и кодировки тоже считаются только по реальным операциям ввода-вывода.
+    """
     name = "inspect_data_io"
     description = ("Входные и выходные данные: форматы, кодировки, пути, "
                    "шаблоны имён выходных файлов, операции чтения/записи. "
@@ -785,6 +823,11 @@ class InspectDataIOTool(Tool):
             for call in _walk_calls(tree):
                 fname = _call_name(call)
                 short = fname.rsplit(".", 1)[-1]
+
+                # Гейт по имени функции: только реальные операции ввода-вывода.
+                if short not in self.READ_FUNCS and short not in self.WRITE_FUNCS:
+                    continue
+
                 target = self._target_hint(call)
                 enc = _const_str(_kwarg(call, "encoding"))
                 if enc:
@@ -800,12 +843,9 @@ class InspectDataIOTool(Tool):
                 else:
                     is_write = short in self.WRITE_FUNCS
 
-                # ── Эшелон 1, правка 5: фильтр мусорных целей ────────────
+                # Отсев мусорных целей: имена переменных, пунктуация, разметка.
                 if target is not None and not _meaningful_io_target(target):
                     target = None
-                if target is None and (not fmt or short not in
-                        self.READ_FUNCS + self.WRITE_FUNCS):
-                    continue
 
                 entry = {"path": rel, "line": call.lineno, "call": fname,
                          "target": (target or "")[:160],
@@ -823,7 +863,7 @@ class InspectDataIOTool(Tool):
             if len(data_files) > 40:
                 out.append(f"  … и ещё {len(data_files) - 40}")
         if formats:
-            out.append("\nФорматы в коде:")
+            out.append("\nФорматы в операциях ввода-вывода:")
             for k, v in sorted(formats.items(), key=lambda x: -x[1])[:12]:
                 out.append(f"  • {k} ({v})")
         if encodings:
@@ -912,6 +952,7 @@ class InspectDataIOTool(Tool):
                 return mapping[suffix]
         return None
 
+
 class InspectEnvironmentTool(Tool):
     name = "inspect_environment"
     description = ("Требования к среде исполнения и внешние взаимодействия: "
@@ -958,12 +999,8 @@ class InspectEnvironmentTool(Tool):
             for call in _walk_calls(tree):
                 fname = _call_name(call)
                 low = fname.lower()
-                # ── Эшелон 1, правка 4: сетевой детектор ─────────────────
-                # Якоримся на начало dotted-имени (httpx.*/requests.*/...),
-                # чтобы не ловить HTTPX_BOILERPLATE_RX.sub и подобное.
-                # Regex-методы и настройки (Timeout/Limits) исключаются.
-                net_kind = _classify_net(fname)
-                if net_kind == "call":
+                # Якорь на начало dotted-имени: HTTPX_BOILERPLATE_RX.sub не сеть.
+                if _classify_net(fname) == "call":
                     url = _const_str(call.args[0]) if call.args else None
                     if url is None:
                         url = _const_str(_kwarg(call, "url"))
@@ -1015,7 +1052,8 @@ class InspectEnvironmentTool(Tool):
             "containers": containers, "network": network, "processes": processes,
             "env_vars": env_vars})
 
-# ── правка 1.3: проектная документация как источник фактов ───
+
+# ── проектная документация как источник фактов ───────────────
 
 DOC_PATTERNS = ("*.md", "*.markdown", "*.rst", "*.txt")
 DOC_PRIORITY_NAMES = ("readme", "описание", "руководство", "применени",
@@ -1026,13 +1064,9 @@ DOC_MAX_CHARS_PER_FILE = 6000
 DOC_MAX_FILES = 25
 DOC_MAX_REQUIREMENTS = 60
 
-# ── Эшелон 1: хелперы для чистых требований ──────────────────
-#
-# Ключевые слова категорий — без окон [^.。\n]*, которые рвали версии
-# (Ubuntu 22.04), имена файлов (config.yaml) и URL на любые точки.
-# Категоризация идёт по целой строке/буллету; границы предложения
-# определяются отдельно в _requirements() умной регуляркой
-# (точка+пробел/конец строки, а не любая точка).
+# Категории требований — по ключевым словам, без окон вокруг них: окно
+# [^.。\n]* рвало версии (Ubuntu 22.04), имена файлов (config.yaml) и URL
+# на любую точку. Границы предложения определяются в _requirements().
 REQUIREMENT_PATTERNS = (
     ("cpu", re.compile(
         r"\b(\d+\s*(?:ядер|ядра|core|cores|vCPU|CPU|поток(?:ов|а)?)|"
@@ -1070,17 +1104,16 @@ REQUIREMENT_PATTERNS = (
 REQUIREMENT_PRIORITY = ("cpu", "disk", "memory", "os", "security",
                         "container", "network", "python", "integration")
 
-# ── Эшелон 1: сетевой детектор ───────────────────────────────
-#
-# Regex-методы (.sub/.match/.search/.compile/...) и настройки
-# (Timeout/Limits) — не сетевые обращения, хотя в их dotted-имени
-# встречается httpx. Возвращает "call" | "settings" | None.
+# Сетевой детектор: regex-методы (.sub/.match/.search/.compile/...) и настройки
+# (Timeout/Limits) — не сетевые обращения, хотя в их имени встречается httpx.
 _REGEX_METHODS = {"sub", "subn", "match", "search", "fullmatch",
                   "findall", "finditer", "split", "compile", "escape"}
 _NET_CLIENT = re.compile(r"^(?:httpx|requests|aiohttp|urllib3|httpcore)\.", re.I)
 _NET_SETTINGS = {"timeout", "limits", "proxy", "transport", "auth"}
 
+
 def _classify_net(dotted: str) -> Optional[str]:
+    """Возвращает "call" | "settings" | None."""
     if not _NET_CLIENT.match(dotted or ""):
         return None
     tail = dotted.rsplit(".", 1)[-1]
@@ -1088,22 +1121,25 @@ def _classify_net(dotted: str) -> Optional[str]:
         return None
     return "settings" if tail.lower() in _NET_SETTINGS else "call"
 
-# ── Эшелон 1: фильтр мусорных целей I/O ─────────────────────
-#
-# Отбрасываем: пустые, чисто пунктуационные, голые имена переменных
-# («path», «self.profile_resolver»), строки без структурных признаков.
+
+# Фильтр целей I/O: пустые, чисто пунктуационные, голые имена переменных
+# («path», «self.profile_resolver») и разметка консоли — не цели операций.
 _IO_JUNK = re.compile(r"^[\W_]+$")
 _IO_BARE_VAR = re.compile(r"^(?:self|cls)\.|^[a-z_][a-z0-9_]*$")
+_IO_MARKUP = re.compile(r"\[/?[a-z][a-z0-9 _#]*\]", re.I)
+
 
 def _meaningful_io_target(t: str) -> bool:
     t = (t or "").strip()
     if not t or _IO_JUNK.match(t) or _IO_BARE_VAR.match(t):
         return False
-    # Есть разделитель пути, расширение или известный формат
+    if _IO_MARKUP.search(t):
+        return False        # [bold]…[/bold], [yellow]⚠ …[/yellow], [dim]…[/dim]
     if re.search(r"[./\\]", t):
         return True
     return t.upper() in {"JSON", "YAML", "XML", "CSV", "TSV", "TOML",
                          "MD", "DOCX", "TXT", "RST", "INI", "CFG"}
+
 
 class ReadDocsTool(Tool):
     name = "read_docs"
@@ -1115,15 +1151,16 @@ class ReadDocsTool(Tool):
 
     def __init__(self):
         super().__init__()
-        # Защита от зацикливания: флаг «документация уже искалась»
+        # Защита от зацикливания: флаг «документация уже искалась».
+        # Модель склонна искать документацию «для каждого модуля отдельно».
         self._search_done: bool = False
         self._cached_result: Optional[str] = None
 
     def _doc_candidate(self, f: Path) -> bool:
         """
-        Б4: документацией считаются файлы корня и каталогов документации.
+        Документацией считаются файлы корня и каталогов документации.
         Инструкции модели (prompts/), тесты и примеры исключаются, как и
-        собственные выводы конвейера (Б1) и служебные заметки.
+        собственные выводы конвейера и служебные заметки.
         """
         if not f.is_file() or is_excluded(f) or is_artifact(f):
             return False
@@ -1132,13 +1169,11 @@ class ReadDocsTool(Tool):
         rel_parts = Path(self._rel(f)).parts
         if any(part in DOC_SKIP_DIRS or part in SKIP_DIRS for part in rel_parts[:-1]):
             return False
-        # Корень репозитория либо каталог документации (на любой глубине)
         if len(rel_parts) == 1:
             return True
         return any(part in DOC_ROOT_DIRS for part in rel_parts[:-1])
 
     async def execute(self, path: str = ".", pattern: str = "") -> str:
-        # Защита от зацикливания: после первого вызова возвращаем кэш или блок
         if self._search_done:
             if self._cached_result is not None:
                 return (self._cached_result +
@@ -1235,7 +1270,6 @@ class ReadDocsTool(Tool):
             "requirements": requirements,
             "total_candidates": len(candidates)})
 
-        # Кэшируем успешный результат
         self._search_done = True
         self._cached_result = result
         return result
@@ -1300,18 +1334,13 @@ class ReadDocsTool(Tool):
                 break
         return " ".join(buf)
 
-    # ── Эшелон 1, правки 1–3: чистые требования ──────────────
-    #
-    # Порядок:
-    #   1. Пропуск блоков кода и таблиц.
-    #   2. Чистка markdown-акцентов (**/* /`), маркеров списков и
-    #      внешних вертикальных черт таблицы.
-    #   3. Разбиение строки на предложения по РЕАЛЬНОЙ границе:
-    #      «точка/!/? + пробел или конец строки». Точки в версиях
-    #      (22.04) и именах файлов (config.yaml) НЕ режут.
-    #   4. Для каждого предложения — одна лучшая категория по
-    #      REQUIREMENT_PRIORITY (disk выигрывает у memory).
-    #   5. Фильтр длины 8–240 символов и дедупликация.
+    # Извлечение требований:
+    #   1. Пропуск блоков кода, заголовков и таблиц.
+    #   2. Чистка markdown-акцентов, маркеров списков и внешних черт таблицы.
+    #   3. Разбиение на предложения по РЕАЛЬНОЙ границе (точка/!/? + пробел):
+    #      точки в версиях (22.04) и именах файлов (config.yaml) не режут.
+    #   4. Одна лучшая категория по REQUIREMENT_PRIORITY.
+    #   5. Фильтр длины и дедупликация.
 
     _REQ_BOLD = re.compile(r"\*{1,3}|`+")
     _REQ_LIST = re.compile(r"^\s*(?:[-*•+]|\d+[.)])\s+")
@@ -1365,7 +1394,8 @@ class ReadDocsTool(Tool):
                 out.append({"category": cat, "path": rel, "line": i, "text": sent})
         return out
 
-# ── этап 10a: структура файлов данных ────────────────────────
+
+# ── структура файлов данных ──────────────────────────────────
 
 DATA_FILE_PATTERNS = ("*.yaml", "*.yml", "*.json", "*.toml", "*.ini", "*.cfg",
                       "*.conf", "*.properties", ".env", ".env.*", "*.env")
@@ -1374,6 +1404,7 @@ MAX_ROWS_PER_FILE = 400
 ROWS_SHOWN = 40
 SCALAR_LIST_LIMIT = 8
 VALUE_STR_LIMIT = 120
+
 
 def _type_name(value: Any) -> str:
     if value is None:
@@ -1392,11 +1423,12 @@ def _type_name(value: Any) -> str:
         return "раздел"
     return type(value).__name__
 
+
 def _scalar_list(values: List[Any]) -> Optional[str]:
     """
-    Правка 1.4: короткий список скаляров показывается перечислением.
-    Прежняя свёртка '<6 элем.' скрывала required_roles и needs — без них
-    раздел о настройке системы не может быть содержательным.
+    Короткий список скаляров показывается перечислением: свёртка '<N элем.>'
+    скрывала required_roles и needs, без которых раздел о настройке системы
+    не может быть содержательным.
     """
     if len(values) > SCALAR_LIST_LIMIT:
         return None
@@ -1412,8 +1444,9 @@ def _scalar_list(values: List[Any]) -> Optional[str]:
             parts.append(str(v))
     return "[" + ", ".join(parts) + "]"
 
+
 def _format_value(value: Any) -> str:
-    """Правка 1.4: значение показывается как есть, без маскировки по имени."""
+    """Значение показывается как есть, без маскировки по имени параметра."""
     if value is None:
         return "null"
     if isinstance(value, bool):
@@ -1433,6 +1466,7 @@ def _format_value(value: Any) -> str:
     if isinstance(value, dict):
         return f"<{len(value)} ключей>"
     return str(type(value).__name__)
+
 
 class InspectDataFilesTool(Tool):
     name = "inspect_data_files"
@@ -1459,7 +1493,6 @@ class InspectDataFilesTool(Tool):
         seen: Set[str] = set()
         for pattern in DATA_FILE_PATTERNS:
             for f in sorted(root.rglob(pattern)):
-                # Б4: отладочные отчёты и блокировки не являются конфигурацией
                 if not f.is_file() or is_excluded(f) or is_artifact(f):
                     continue
                 rel = self._rel(f)
@@ -1545,10 +1578,7 @@ class InspectDataFilesTool(Tool):
     # ── форматы ──────────────────────────────────────────────
 
     def _parse_env(self, raw: str, comments: Dict[int, str]) -> List[Dict[str, Any]]:
-        """
-        Правка 1.4: .env обрабатывается как остальные форматы — имя и значение.
-        Переменные окружения не являются секретами сами по себе.
-        """
+        """.env обрабатывается как остальные форматы: имя и значение."""
         rows = []
         for i, line in enumerate(raw.splitlines(), 1):
             s = line.strip()
@@ -1675,6 +1705,7 @@ class InspectDataFilesTool(Tool):
         else:
             rows.append(self._row(prefix or "(корень)", _type_name(node), node, "", 0))
 
+
 # ── реестр инструментов ──────────────────────────────────────
 
 ALL_TOOLS = (
@@ -1684,10 +1715,11 @@ ALL_TOOLS = (
     InspectDataFilesTool, ReadDocsTool,
 )
 
+
 def build_tools(config: Optional[Dict[str, Any]] = None) -> List[Tool]:
     """
-    Единая точка создания набора инструментов. Регистрирует ReadDocsTool
-    и применяет необязательный перечень маскировки из agent.mask_config_keys.
+    Единая точка создания набора инструментов. Применяет необязательный
+    перечень маскировки из agent.mask_config_keys.
     """
     cfg = (config or {}).get("agent", {}) or {}
     mask_keys = cfg.get("mask_config_keys") or []

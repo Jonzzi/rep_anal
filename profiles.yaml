@@ -5,17 +5,18 @@
 #  в config.yaml. При отсутствии назначения применяется умолчание
 #  продукта (default_section_profile / plan_profile) или prose.
 #
-#  ПРАВКИ УРОВНЯ 1:
-#   1.2 required_facts — обязательные разделы ДОСЬЕ для продукта.
-#       Пустой раздел означает «не собиралось», а не «проверено — нет».
-#       Исследователь добирает недостающие инструменты вместо завершения;
-#       main.py объявляет пробелы перед планированием и в итоге прогона.
-#       Допустимые имена: tree, modules, deps, excerpts, search,
-#       interfaces, dataflow, environment, datafiles, documentation, subsystems.
-#   1.3 needs: documentation — роли, которые физически не могут быть
-#       написаны из кода. Требования к техническим средствам, условия
-#       применения, назначение системы берутся из проектной документации
-#       (read_docs), а код служит для проверки реализации.
+#  required_facts — обязательные разделы досье для продукта.
+#      Пустой раздел означает «не собиралось», а не «проверено — нет».
+#      Исследователь добирает недостающие инструменты вместо завершения;
+#      main.py объявляет пробелы перед планированием и в итоге прогона.
+#      Допустимые имена: tree, modules, deps, excerpts, search,
+#      interfaces, dataflow, environment, datafiles, documentation,
+#      subsystems, product_outputs, graph.
+#
+#  needs: documentation — роли, которые физически не могут быть
+#      написаны из кода. Требования к техническим средствам, условия
+#      применения, назначение системы берутся из проектной документации
+#      (read_docs), а код служит для проверки реализации.
 # ═══════════════════════════════════════════════════════════════
 
 products:
@@ -41,7 +42,6 @@ products:
     plan_profile: structured
     default_section_profile: prose
 
-    # Правка 1.2: без этих разделов досье неполно для README
     required_facts:
       - interfaces          # способ вызова, точки входа
       - datafiles           # параметры настройки
@@ -54,7 +54,6 @@ products:
     roles:
       overview:
         description: "Общее описание проекта, назначение и область применения"
-        # Правка 1.3: назначение берётся из документации, не из имён файлов
         needs: [documentation, modules, deps]
         min_chars: 400
         tables: [documentation]
@@ -75,7 +74,6 @@ products:
         tables: [dependencies]
       quickstart:
         description: "Инструкция по установке и первому запуску"
-        # Способ развёртывания описан в документации, а не выводится из кода
         needs: [documentation, interfaces, deps]
         min_chars: 300
       configuration:
@@ -131,7 +129,7 @@ products:
     plan_profile: structured
     default_section_profile: prose
 
-    # Правка 1.2: ревью утверждает о дефектах — ему нужны свидетельства.
+    # Ревью утверждает о дефектах — ему нужны свидетельства.
     # documentation НЕ обязательна: ревью возможно и без неё.
     # excerpts добираются автоматически по инвентарю (agent._queue_excerpt_reads).
     required_facts:
@@ -155,7 +153,7 @@ products:
         needs: [excerpts, modules]
         min_chars: 600
         citations: true
-        llm_profile: analysis   # ← включить после замера P4
+        llm_profile: analysis
       recommendations:
         description: "Приоритизированные действия по устранению проблем"
         needs: [modules]
@@ -192,15 +190,16 @@ products:
     max_sections: 15
     min_sections: 7
     allow_extra_roles: false
-    section_max_chars: 16000
-    retries: 2
+    section_max_chars: 20000
+    retries: 3
     language: "ru"
 
     plan_profile: structured
     default_section_profile: prose
 
-    # Правка 1.2: полный набор по ГОСТ — каждый раздел документа
-    # опирается на свой раздел свидетельств.
+    # Полный набор по ГОСТ: каждый раздел документа опирается
+    # на свой раздел свидетельств. product_outputs и graph НЕ входят:
+    # они заполняются конвейером до цикла агента и не бывают пустыми.
     required_facts:
       - interfaces          # § 5 Вызов и загрузка
       - dataflow            # § 6, 7 Входные и выходные данные
@@ -209,7 +208,7 @@ products:
       - documentation       # § 1, 2, 4 — невыводимо из кода
       - excerpts            # § 3.1, 3.2 — алгоритм и методы по коду
       - product_outputs     # § 7 — выходные артефакты продукта (не из кода)
-      
+
     required_roles:
       - general_info
       - functional_purpose
@@ -237,13 +236,11 @@ products:
     roles:
       general_info:
         description: "Обозначение, наименование, необходимое ПО, языки программирования"
-        # Правка 1.3: обозначение и наименование — из документации/реквизитов
         needs: [documentation, modules, deps, interfaces]
         min_chars: 300
         tables: [documentation]
       functional_purpose:
         description: "Классы решаемых задач, назначение, функциональные ограничения"
-        # Назначение системы нельзя вывести из имён модулей
         needs: [documentation, modules, subsystems]
         min_chars: 400
         depends_on: [general_info]
@@ -259,19 +256,19 @@ products:
         depends_on: [functional_purpose]
       structure:
         description: "Состав программы: подсистемы, их функции и связи между ними"
-        needs: [subsystems, modules]
+        needs: [subsystems, modules, graph]
         min_chars: 500
-        tables: [subsystems, modules]
+        tables: [subsystems, modules, module_graph]
         depends_on: [algorithm, methods]
       external_links:
         description: "Связи программы с другими программами и внешними службами"
-        needs: [environment, interfaces, documentation, deps, datafiles]
+        needs: [environment, interfaces, documentation, deps, datafiles, graph]
         min_chars: 300
         tables: [external_links]
         depends_on: [structure]
       technical_means:
         description: "Типы ЭВМ и устройств для работы программы"
-        # Правка 1.3: ядра CPU, память, ОС, МРД есть ТОЛЬКО в документации.
+        # Ядра CPU, память, ОС, МРД есть ТОЛЬКО в документации.
         # Из кода эти требования невыводимы в принципе.
         needs: [documentation, environment]
         min_chars: 200
@@ -279,7 +276,6 @@ products:
         depends_on: [structure]
       invocation:
         description: "Способ вызова программы, входные точки, команды запуска"
-        # Развёртывание (Docker, systemd, порты) описано в документации
         needs: [documentation, interfaces]
         min_chars: 300
         tables: [entry_points, cli_arguments]
