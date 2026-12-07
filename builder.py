@@ -1,21 +1,26 @@
 """
-builder.py — генерация секций (этап 4.4 + P2 + P3 + правки области + правка 3).
+builder.py — генерация секций.
 
 Порядок генерации топологический по depends_on ролей; порядок в документе
 задаётся планом. Выжимки передаются от ВСЕХ готовых секций.
 
-Лестница повторов (P3 + правка 3):
+Лестница повторов:
   initial → thinking_off / validation_retry / truncation_retry / degen_retry → TODO.
 Ступень фиксируется в манифесте.
 
-ПРАВКА 3: отдельная ступень degen_retry для дегенерации потока. При первом
-DEGENERATED в initial переход на одну попытку с повышенной температурой и
-repeat_penalty. Профиль и бюджет не меняются. Если не помогло — TODO.
-Параметры ступени читаются из config.yaml (builder.degen_retry).
+Ступень degen_retry: при дегенерации потока выполняется одна попытка с
+повышенной температурой и repeat_penalty. Профиль и бюджет не меняются.
+Параметры читаются из config.yaml (builder.degen_retry).
 
-ПРАВКА ОБЛАСТИ: ступень восстановления передаёт call_override=profile_override,
-а не override=. Это гарантирует, что профиль восстановления действует только
-на один вызов и не протекает на все последующие секции сборки.
+Ступень восстановления передаёт call_override=profile_override, а не override=:
+профиль восстановления действует только на один вызов и не протекает на все
+последующие секции сборки.
+
+Эшелон 4 — детерминированный линтер:
+  Перед валидацией тело секции проходит через strip_meta_leaks (validation.py),
+  который вырезает завершающие абзацы с мета-утечками — фразами, где модель
+  комментирует полноту предоставленных ей фактов. Если мета-утечка осталась в
+  середине текста, секция отклоняется и уходит в validation_retry с подсказкой.
 """
 from __future__ import annotations
 
@@ -31,7 +36,7 @@ from llm import LLMClient, StopReason
 from manifest import BuildStatus, Manifest, RetryStage, SectionRecord, SectionStatus
 from planner import Plan
 from profiles import ProductProfile, SectionSpec, generation_order
-from validation import normalize_body, validate_section
+from validation import normalize_body, validate_section, strip_meta_leaks, META_LEAK_HINT
 
 console = Console()
 
@@ -57,7 +62,7 @@ class SectionBuilder:
             "chunks_per_file", 2))
         self.section_max_chars = 6000
 
-        # Правка 3: параметры ступени degen_retry из конфига
+        # Параметры ступени degen_retry из конфига
         degen_cfg = config.get("builder", {}).get("degen_retry", {}) or {}
         self.degen_temperature_add = float(degen_cfg.get(
             "temperature_add", DEFAULT_DEGEN_TEMPERATURE_ADD))
@@ -66,7 +71,7 @@ class SectionBuilder:
         self.degen_max_temperature = float(degen_cfg.get(
             "max_temperature", DEFAULT_DEGEN_MAX_TEMPERATURE))
 
-        # P2: устанавливаются оркестратором перед build()
+        # Устанавливаются оркестратором перед build()
         self.profile_resolver: Any = None
         self.telemetry: Any = None
 
@@ -191,7 +196,8 @@ class SectionBuilder:
         focus_files = self._extract_focus_files(spec.goal)
         context = dossier.for_section(
             needs, max_chars=self.section_max_chars,
-            focus_files=focus_files, orientation_chars=self.orientation_chars, chunks_per_file=self.chunks_per_file)
+            focus_files=focus_files, orientation_chars=self.orientation_chars,
+            chunks_per_file=self.chunks_per_file)
         digest = self._problems_digest(done_bodies, spec.role)
         style = self._load_prompt(profile.style_prompt)
         section_tpl = self._load_prompt(profile.section_prompt)
@@ -230,7 +236,7 @@ class SectionBuilder:
                 stage = RetryStage.DEGEN_RETRY
                 break
 
-            # Пустая обрезка → проверка размышления (правка 2)
+            # Пустая обрезка → проверка размышления
             if res.stop_reason == StopReason.TRUNCATED and not body.strip():
                 current_profile = self._get_current_profile(spec)
                 if current_profile is not None and not current_profile.thinking:
@@ -312,7 +318,7 @@ class SectionBuilder:
 
             total_attempts += 1
 
-            # Правка 1: использовать recovery_profile, а не structured
+            # Использовать recovery_profile, а не structured
             current_profile = self._get_current_profile(spec)
             recovery_name = "structured"  # fallback
             if current_profile is not None:
@@ -461,7 +467,7 @@ class SectionBuilder:
 
             return self._make_todo(last_detail), total_attempts, RetryStage.TODO
 
-        # ── Ступень 5: DEGEN_RETRY (правка 3) ────────────────
+        # ── Ступень 5: DEGEN_RETRY ───────────────────────────
         if stage == RetryStage.DEGEN_RETRY:
             if self.stop_event and self.stop_event.is_set():
                 return "", total_attempts, stage
@@ -580,9 +586,15 @@ class SectionBuilder:
     def _normalize(res: Any, spec: SectionSpec) -> str:
         if not res.text:
             return ""
-        return normalize_body(
+        body = normalize_body(
             res.text, spec.title,
             heading_base_level=getattr(spec, "heading_base_level", 3))
+        # Эшелон 4: вырезаем завершающие абзацы с мета-утечками,
+        # чтобы не тратить повторный вызов модели на их удаление.
+        body, stripped = strip_meta_leaks(body)
+        if stripped:
+            console.print(f"   [dim]вырезано абзацев с мета-утечками: {stripped}[/dim]")
+        return body
 
     @staticmethod
     def _print_warnings(vr: Any) -> None:
@@ -650,7 +662,7 @@ class SectionBuilder:
 
     @staticmethod
     def _focus_files(spec: SectionSpec, dossier: Any = None) -> List[str]:
-        """Совместимость с тестами этапа 4.2: сигнатура (spec, dossier)."""
+        """Совместимость с тестами: сигнатура (spec, dossier)."""
         return SectionBuilder._extract_focus_files(getattr(spec, "goal", ""))
 
     @staticmethod
@@ -669,6 +681,8 @@ class SectionBuilder:
             low = p.lower()
             if "ссылк" in low or "цитат" in low:
                 hints.append("добавь ссылки на конкретные файлы и строки кода")
+            elif "мета-утечка" in low:
+                hints.append(META_LEAK_HINT)
             elif "короч" in low or "минимум" in low or "объём" in low:
                 hints.append("увеличь объём текста")
             elif "повтор" in low or "дословн" in low:

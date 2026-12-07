@@ -25,14 +25,15 @@ WriteFileTool отсутствует: запись файлов — ответс
   служебные заметки, отладочные отчёты и файлы блокировок.
 
 Качество свидетельств:
-  - требования из документации categorизируются по ключевым словам, границы
+  - требования из документации категорируются по ключевым словам, границы
     предложения определяются отдельно: точки в версиях (22.04) и именах
     файлов (config.yaml) не рвут формулировку;
   - одно требование — одна категория, disk приоритетнее memory;
   - markdown-акценты и маркеры списков чистятся из текста требований;
   - сетевой детектор исключает regex-методы и настройки (Timeout/Limits);
-  - операции I/O учитываются только для вызовов из READ_FUNCS/WRITE_FUNCS,
-    цели фильтруются от имён переменных, пунктуации и разметки консоли;
+  - операции I/O учитываются только для файловых вызовов и только при
+    наличии осмысленной файловой цели; операции в памяти (над переменными,
+    сообщениями, регулярками) в таблицы не попадают;
   - значения конфигурации показываются как есть; маскировка возможна только
     по явному перечню имён через set_mask_keys().
 
@@ -204,9 +205,6 @@ class ReadFileTool(Tool):
 
     - Без start_line/end_line: читает файл целиком (обрезается при большом размере).
     - С start_line и/или end_line: читает диапазон строк с нумерацией.
-
-    Разделение на два инструмента приводило к тому, что модель вызывала
-    read_file с параметрами диапазона и получала TypeError, тратя шаги.
     """
     name = "read_file"
     description = ("Читает файл целиком или диапазон строк с нумерацией. "
@@ -222,7 +220,6 @@ class ReadFileTool(Tool):
         if not p.is_file():
             return f"❌ Файл не найден: {path}"
 
-        # ── режим диапазона ──────────────────────────────────
         if start_line is not None or end_line is not None:
             lines = self._read(p).splitlines()
             total = len(lines)
@@ -238,7 +235,6 @@ class ReadFileTool(Tool):
                                 "start": s, "end": e, "total": total,
                                 "content": body})
 
-        # ── режим полного файла ──────────────────────────────
         content = self._read(p)
         shown = content[:self.MAX_CHARS]
         note = (f"\n\n... [обрезано, всего {len(content)} символов]"
@@ -312,10 +308,8 @@ def analyze_source(src: str, rel: str) -> Dict[str, Any]:
     Детерминированный разбор Python-модуля. Вынесено из инструмента, чтобы
     предварительный обход репозитория использовал ту же логику без вызова LLM.
 
-    Методы собираются со признаками, считается methods_total, класс помечается
-    как dataclass/enum. Импорты сохраняются в двух формах: «os.path» для
-    ast.Import и «from dossier import X, Y» для ast.ImportFrom — по ним
-    dossier строит граф связей.
+    Импорты сохраняются в двух формах: «os.path» для ast.Import и
+    «from dossier import X, Y» для ast.ImportFrom — по ним dossier строит граф.
     """
     tree = ast.parse(src)
     classes: List[Dict[str, Any]] = []
@@ -786,19 +780,25 @@ class InspectInterfacesTool(Tool):
 
 class InspectDataIOTool(Tool):
     """
-    Входные и выходные данные. Операция учитывается только если вызов входит
-    в READ_FUNCS/WRITE_FUNCS: без этого гейта в таблицу попадали console.print,
-    regex-шаблоны и любые строки с «.» или «/» — сотни мусорных записей.
-    Форматы и кодировки тоже считаются только по реальным операциям ввода-вывода.
+    Входные и выходные данные. Учитываются только файловые операции
+    (см. READ_FUNCS / WRITE_FUNCS) и только при наличии осмысленной файловой
+    цели. Операции в памяти — чтение/сериализация строк и объектов
+    (сообщений консоли, переменных, регулярок, шаблонов) — в таблицы не
+    попадают, поэтому в §6 и §7 нет мусорных строк вида '[bold]…' или
+    'ExploreStatus.STEP_LIMIT'. Форматы и кодировки считаются только по
+    файловым операциям.
     """
     name = "inspect_data_io"
     description = ("Входные и выходные данные: форматы, кодировки, пути, "
                    "шаблоны имён выходных файлов, операции чтения/записи. "
                    "Args: path (str, default '.')")
-    READ_FUNCS = ("open", "read_text", "read_bytes", "load", "loads", "safe_load",
-                  "read_csv", "read_json", "read_excel", "parse")
-    WRITE_FUNCS = ("write_text", "write_bytes", "dump", "dumps", "to_csv",
-                   "to_json", "to_excel", "write")
+    # Только реальные файловые операции. Операции в памяти (над строками и
+    # объектами) не являются вводом-выводом в смысле ГОСТ: убраны
+    # load / loads / dump / dumps / parse / write.
+    READ_FUNCS = ("open", "read_text", "read_bytes", "safe_load",
+                  "read_csv", "read_json", "read_excel")
+    WRITE_FUNCS = ("write_text", "write_bytes", "to_csv",
+                   "to_json", "to_excel")
 
     async def execute(self, path: str = ".") -> str:
         root = self._resolve(path)
@@ -823,12 +823,17 @@ class InspectDataIOTool(Tool):
             for call in _walk_calls(tree):
                 fname = _call_name(call)
                 short = fname.rsplit(".", 1)[-1]
-
-                # Гейт по имени функции: только реальные операции ввода-вывода.
+                # Гейт по имени функции: только файловые операции ввода-вывода.
                 if short not in self.READ_FUNCS and short not in self.WRITE_FUNCS:
                     continue
-
                 target = self._target_hint(call)
+                # Отсев мусорных целей: переменные, сообщения, разметка, шаблоны.
+                if target is not None and not _meaningful_io_target(target):
+                    target = None
+                # Без файловой цели операция не попадает ни в статистику,
+                # ни в таблицы: это операция в памяти, а не ввод-вывод.
+                if not target:
+                    continue
                 enc = _const_str(_kwarg(call, "encoding"))
                 if enc:
                     encodings[enc] = encodings.get(enc, 0) + 1
@@ -842,13 +847,8 @@ class InspectDataIOTool(Tool):
                     is_write = any(m in mode for m in "waxWAX+")
                 else:
                     is_write = short in self.WRITE_FUNCS
-
-                # Отсев мусорных целей: имена переменных, пунктуация, разметка.
-                if target is not None and not _meaningful_io_target(target):
-                    target = None
-
                 entry = {"path": rel, "line": call.lineno, "call": fname,
-                         "target": (target or "")[:160],
+                         "target": target[:160],
                          "encoding": (enc or "")[:32],
                          "format": (fmt or "")[:16]}
                 if is_write:
@@ -863,7 +863,7 @@ class InspectDataIOTool(Tool):
             if len(data_files) > 40:
                 out.append(f"  … и ещё {len(data_files) - 40}")
         if formats:
-            out.append("\nФорматы в операциях ввода-вывода:")
+            out.append("\nФорматы в файловых операциях:")
             for k, v in sorted(formats.items(), key=lambda x: -x[1])[:12]:
                 out.append(f"  • {k} ({v})")
         if encodings:
@@ -1122,23 +1122,49 @@ def _classify_net(dotted: str) -> Optional[str]:
     return "settings" if tail.lower() in _NET_SETTINGS else "call"
 
 
-# Фильтр целей I/O: пустые, чисто пунктуационные, голые имена переменных
-# («path», «self.profile_resolver») и разметка консоли — не цели операций.
+# ── Фильтр целей операций ввода-вывода ───────────────────────
+#
+# Цель должна выглядеть как файл или путь. Отбрасываются:
+#   - пустые и чисто пунктуационные строки;
+#   - сообщения консоли и rich-разметка ([bold]…[/bold]);
+#   - шаблоны с плейсхолдерами форматирования ({…});
+#   - регулярные выражения;
+#   - переменные и цепочки атрибутов (dossier.modules, self.log_file);
+#   - произвольный текст без признаков пути.
+# Порядок проверок важен: путь и расширение проверяются ДО цепочки
+# идентификаторов, иначе «config.yaml» был бы принят за атрибут.
 _IO_JUNK = re.compile(r"^[\W_]+$")
-_IO_BARE_VAR = re.compile(r"^(?:self|cls)\.|^[a-z_][a-z0-9_]*$")
-_IO_MARKUP = re.compile(r"\[/?[a-z][a-z0-9 _#]*\]", re.I)
+_IO_IDENT_CHAIN = re.compile(r"^[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*$")
+_IO_MARKUP = re.compile(r"\[/?[a-zA-Z][a-zA-Z0-9 _#=:,.]*\]")
+_IO_PLACEHOLDER = re.compile(r"\{[^{}]*\}")
+_IO_REGEXY = re.compile(r"[$^]|\(\?|\[\^")
+_IO_FILE_EXT = re.compile(
+    r"\.(yaml|yml|json|jsonl|toml|ini|cfg|conf|properties|env|md|markdown|"
+    r"rst|txt|py|pyc|pyo|docx|doc|pdf|csv|tsv|xml|html|htm|log|lock|svg|"
+    r"png|jpg|jpeg|gif|whl|gz|zip)$", re.IGNORECASE)
 
 
 def _meaningful_io_target(t: str) -> bool:
+    """Цель операции ввода-вывода должна выглядеть как файл или путь."""
     t = (t or "").strip()
-    if not t or _IO_JUNK.match(t) or _IO_BARE_VAR.match(t):
+    if not t or _IO_JUNK.match(t):
         return False
-    if _IO_MARKUP.search(t):
-        return False        # [bold]…[/bold], [yellow]⚠ …[/yellow], [dim]…[/dim]
-    if re.search(r"[./\\]", t):
+    # Путь с разделителем — файловая цель.
+    if "/" in t or "\\" in t:
         return True
-    return t.upper() in {"JSON", "YAML", "XML", "CSV", "TSV", "TOML",
-                         "MD", "DOCX", "TXT", "RST", "INI", "CFG"}
+    if _IO_MARKUP.search(t):
+        return False
+    if _IO_PLACEHOLDER.search(t):
+        return False
+    if _IO_REGEXY.search(t):
+        return False
+    # Имя файла с известным расширением — раньше цепочки идентификаторов.
+    if _IO_FILE_EXT.search(t):
+        return True
+    # Цепочка идентификаторов без расширения — переменная или атрибут.
+    if _IO_IDENT_CHAIN.match(t):
+        return False
+    return False
 
 
 class ReadDocsTool(Tool):
@@ -1152,7 +1178,6 @@ class ReadDocsTool(Tool):
     def __init__(self):
         super().__init__()
         # Защита от зацикливания: флаг «документация уже искалась».
-        # Модель склонна искать документацию «для каждого модуля отдельно».
         self._search_done: bool = False
         self._cached_result: Optional[str] = None
 
