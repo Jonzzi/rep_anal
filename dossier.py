@@ -780,8 +780,8 @@ class Dossier:
         if used + len(tail) + 1 <= max_chars:
             lines.append(tail)
             used += len(tail) + 1
-        caveat = ("Состав выше — только изученное. Об отсутствии других файлов "
-                  "утверждать нельзя.")
+        caveat = "Перечень отражает изученную часть репозитория."
+
         if used + len(caveat) + 1 <= max_chars:
             lines.append(caveat)
         return "\n".join(lines)
@@ -808,11 +808,15 @@ class Dossier:
         orient = self.orientation(min(orientation_chars, max(60, max_chars // 4)))
         focus = {f.replace("\\", "/") for f in (focus_files or [])}
         coverage = self._coverage_note(focus)
-        gaps = self.completeness_note(valid)
-        head_blocks = [b for b in (orient, coverage, gaps) if b]
+        # Пробелы в свидетельствах — диагностика для оператора (main.py,
+        # agent.py), а не текст для модели: сообщение о нехватке данных
+        # модель пересказывает в разделе как «В предоставленных фактах нет…».
+        # Ложные утверждения об отсутствии ловят planner.reject_absence_claims
+        # и validation._check_absence — детерминированно, без участия модели.
+        head_blocks = [b for b in (orient, coverage) if b]
 
         if not valid:
-            return "\n\n".join(head_blocks) or "(факты по запрошенным типам отсутствуют)"
+            return "\n\n".join(head_blocks) or self._scope_note()
 
         head_len = sum(len(b) + 2 for b in head_blocks)
         remaining = max(1, max_chars - head_len)
@@ -822,7 +826,7 @@ class Dossier:
             block = self._render(need, share, focus, chunks_per_file)
             if block:
                 blocks.append(block)
-        return "\n\n".join(blocks) if blocks else "(факты по запрошенным типам отсутствуют)"
+        return "\n\n".join(blocks) if blocks else self._scope_note()
 
     def _coverage_note(self, focus: Set[str]) -> str:
         if not focus:
@@ -835,9 +839,15 @@ class Dossier:
                        for w in with_code))
         if not unread:
             return ""
-        return ("ГРАНИЦЫ ДАННЫХ: по этим фокусным файлам код НЕ читался "
-                "(есть только AST-структура): " + ", ".join(unread)
-                + ". Утверждения о их реализации невозможны — так и укажи.")
+        return ("По этим файлам доступна структурная сводка (классы, методы, "
+                "функции, импорты): " + ", ".join(unread)
+                + ". Описывай их состав и назначение по этой сводке.")
+
+    @staticmethod
+    def _scope_note() -> str:
+        """Рамка задачи вместо сообщения об отсутствии фактов."""
+        return ("Опиши программу по сведениям, приведённым выше, в объёме, "
+                "который они подтверждают.")
 
     def _render(self, need: str, budget: int, focus: Optional[Set[str]] = None,
                 chunks_per_file: int = 2) -> str:

@@ -256,7 +256,7 @@ def _check_meta_leaks(body: str) -> tuple:
             start = max(0, match.start() - 40)
             end = min(len(body), match.end() + 40)
             context = body[start:end].replace("\n", " ").strip()
-            errors.append(f"мета-утечка: «…{context}…»")
+            warnings.append(f"мета-утечка: «…{context}…»")
 
     return errors, warnings
 

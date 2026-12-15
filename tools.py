@@ -31,9 +31,10 @@ WriteFileTool отсутствует: запись файлов — ответс
   - одно требование — одна категория, disk приоритетнее memory;
   - markdown-акценты и маркеры списков чистятся из текста требований;
   - сетевой детектор исключает regex-методы и настройки (Timeout/Limits);
-  - операции I/O учитываются только для файловых вызовов и только при
-    наличии осмысленной файловой цели; операции в памяти (над переменными,
-    сообщениями, регулярками) в таблицы не попадают;
+  - операции ввода-вывода отбираются по имени файловой функции; цель
+    очищается от переменных, разметки и шаблонов, но сама операция
+    сохраняется — p.read_text(encoding=…) есть файловая операция, даже
+    когда имя файла задано переменной и статически не разрешается;
   - значения конфигурации показываются как есть; маскировка возможна только
     по явному перечню имён через set_mask_keys().
 
@@ -57,7 +58,7 @@ SKIP_DIRS = {".git", "__pycache__", ".venv", "venv", "node_modules",
              "site-packages", "dist", "build", ".tox", ".eggs",
              ".old", "old", "archive", "deprecated", "legacy"}
 
-# Исключения ПО ПУТУ (относительно корня репозитория), а не по имени.
+# Исключения ПО ПУТИ (относительно корня репозитория), а не по имени.
 # Пусто по умолчанию: заполняется из main.py через register_exclude_path().
 EXCLUDE_PATHS: Set[str] = set()
 
@@ -220,6 +221,7 @@ class ReadFileTool(Tool):
         if not p.is_file():
             return f"❌ Файл не найден: {path}"
 
+        # ── режим диапазона ──────────────────────────────────
         if start_line is not None or end_line is not None:
             lines = self._read(p).splitlines()
             total = len(lines)
@@ -235,6 +237,7 @@ class ReadFileTool(Tool):
                                 "start": s, "end": e, "total": total,
                                 "content": body})
 
+        # ── режим полного файла ──────────────────────────────
         content = self._read(p)
         shown = content[:self.MAX_CHARS]
         note = (f"\n\n... [обрезано, всего {len(content)} символов]"
@@ -780,24 +783,33 @@ class InspectInterfacesTool(Tool):
 
 class InspectDataIOTool(Tool):
     """
-    Входные и выходные данные. Учитываются только файловые операции
-    (см. READ_FUNCS / WRITE_FUNCS) и только при наличии осмысленной файловой
-    цели. Операции в памяти — чтение/сериализация строк и объектов
-    (сообщений консоли, переменных, регулярок, шаблонов) — в таблицы не
-    попадают, поэтому в §6 и §7 нет мусорных строк вида '[bold]…' или
-    'ExploreStatus.STEP_LIMIT'. Форматы и кодировки считаются только по
-    файловым операциям.
+    Входные и выходные данные.
+
+    Отбор операций — по имени файловой функции (READ_FUNCS / WRITE_FUNCS):
+    операции в памяти (json.loads, ast.parse, argparse.parse_args) и вывод
+    в консоль в перечень не входят, поэтому мусор вида '[bold]…' или
+    'ExploreStatus.STEP_LIMIT' в таблицы не попадает.
+
+    Цель очищается от переменных, разметки и шаблонов, но операция
+    СОХРАНЯЕТСЯ: p.read_text(encoding=…) — реальная файловая операция, даже
+    когда имя файла задано переменной и статически не разрешается. В таблице
+    такая строка получает прочерк в колонке «Данные», но несёт формат,
+    кодировку и место в коде. Отбрасывание таких записей лишало разделы
+    о входных и выходных данных фактической базы.
     """
     name = "inspect_data_io"
     description = ("Входные и выходные данные: форматы, кодировки, пути, "
                    "шаблоны имён выходных файлов, операции чтения/записи. "
                    "Args: path (str, default '.')")
-    # Только реальные файловые операции. Операции в памяти (над строками и
-    # объектами) не являются вводом-выводом в смысле ГОСТ: убраны
-    # load / loads / dump / dumps / parse / write.
+    # Только файловые операции. Убраны load / loads / dump / dumps / parse —
+    # это работа со строками и объектами в памяти; убран write — он одинаково
+    # обозначает запись в файл, в stdout и в сокет. Запись в журнал всё равно
+    # учитывается: open(..., "a") проходит гейт и определяется как запись
+    # по режиму. save добавлен: manifest.save / dossier.save / plan.save /
+    # doc.save — реальные выходы изделия.
     READ_FUNCS = ("open", "read_text", "read_bytes", "safe_load",
                   "read_csv", "read_json", "read_excel")
-    WRITE_FUNCS = ("write_text", "write_bytes", "to_csv",
+    WRITE_FUNCS = ("write_text", "write_bytes", "save", "to_csv",
                    "to_json", "to_excel")
 
     async def execute(self, path: str = ".") -> str:
@@ -823,21 +835,17 @@ class InspectDataIOTool(Tool):
             for call in _walk_calls(tree):
                 fname = _call_name(call)
                 short = fname.rsplit(".", 1)[-1]
-                # Гейт по имени функции: только файловые операции ввода-вывода.
+                # Гейт по имени функции: только файловые операции.
                 if short not in self.READ_FUNCS and short not in self.WRITE_FUNCS:
                     continue
+
                 target = self._target_hint(call)
-                # Отсев мусорных целей: переменные, сообщения, разметка, шаблоны.
-                if target is not None and not _meaningful_io_target(target):
-                    target = None
-                # Без файловой цели операция не попадает ни в статистику,
-                # ни в таблицы: это операция в памяти, а не ввод-вывод.
-                if not target:
-                    continue
                 enc = _const_str(_kwarg(call, "encoding"))
                 if enc:
                     encodings[enc] = encodings.get(enc, 0) + 1
                 fmt = self._format_hint(fname, target)
+                if fmt is None:
+                    fmt = self._payload_format(call)
                 if fmt:
                     formats[fmt] = formats.get(fmt, 0) + 1
                 mode = _const_str(call.args[1]) if len(call.args) > 1 else None
@@ -847,8 +855,14 @@ class InspectDataIOTool(Tool):
                     is_write = any(m in mode for m in "waxWAX+")
                 else:
                     is_write = short in self.WRITE_FUNCS
+
+                # Цель очищается, но операция сохраняется: имя файла может
+                # быть задано переменной и статически не разрешаться.
+                if target is not None and not _meaningful_io_target(target):
+                    target = ""
+
                 entry = {"path": rel, "line": call.lineno, "call": fname,
-                         "target": target[:160],
+                         "target": (target or "")[:160],
                          "encoding": (enc or "")[:32],
                          "format": (fmt or "")[:16]}
                 if is_write:
@@ -944,12 +958,30 @@ class InspectDataIOTool(Tool):
         if target:
             suffix = Path(target.split("{")[0]).suffix.lower()
             mapping = {".yaml": "YAML", ".yml": "YAML", ".json": "JSON",
-                       ".toml": "TOML", ".csv": "CSV", ".tsv": "TSV",
-                       ".xml": "XML", ".md": "Markdown", ".txt": "текст",
-                       ".rst": "reStructuredText",
+                       ".jsonl": "JSON", ".toml": "TOML", ".csv": "CSV",
+                       ".tsv": "TSV", ".xml": "XML", ".md": "Markdown",
+                       ".txt": "текст", ".rst": "reStructuredText",
+                       ".docx": "DOCX", ".log": "журнал",
                        ".ini": "INI", ".cfg": "INI", ".env": "переменные окружения"}
             if suffix in mapping:
                 return mapping[suffix]
+        return None
+
+    @staticmethod
+    def _payload_format(call: ast.Call) -> Optional[str]:
+        """
+        Формат по содержимому записи: path.write_text(json.dumps(...)) → JSON.
+        Имя файла часто задано переменной, а формат виден в сериализаторе.
+        """
+        for node in list(call.args) + [kw.value for kw in call.keywords]:
+            for sub in ast.walk(node):
+                if isinstance(sub, ast.Call):
+                    name = _call_name(sub).lower()
+                    for key, fmt in (("json.dump", "JSON"),
+                                     ("yaml.safe_dump", "YAML"),
+                                     ("yaml.dump", "YAML")):
+                        if key in name:
+                            return fmt
         return None
 
 

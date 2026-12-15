@@ -304,13 +304,19 @@ def io_operations_table(dossier, direction: str = "read", limit: int = 40) -> st
     if f is None:
         return _not_collected("inspect_data_io")
     ops = f.reads if direction == "read" else f.writes
+    label = "Чтение" if direction == "read" else "Запись"
     if not ops:
-        label = "Чтение" if direction == "read" else "Запись"
-        has_any = bool(f.reads or f.writes)
-        note = NOT_COLLECTED_NOTE if not has_any else ""
-        return f"{label}: операции не обнаружены среди изученных модулей. {note}"
+        collected = bool(f.reads or f.writes or f.data_files
+                         or f.formats or f.encodings)
+        if not collected:
+            return f"{label}: {_not_collected('inspect_data_io')}"
+        return (f"{label}: операции с определимыми файловыми целями "
+                f"среди изученных модулей не выявлены.")
+    # Строки с разрешённым именем файла — первыми: они несут конкретику.
+    ordered = sorted(ops, key=lambda o: (not o.get("target"),
+                                         o.get("path", ""), o.get("line", 0)))
     rows = []
-    for o in ops[:limit]:
+    for o in ordered[:limit]:
         rows.append([o.get("target") or "—", o.get("format") or "—",
                      o.get("encoding") or "—", f"{o['path']}:{o['line']}"])
     table = md_table(["Данные", "Формат", "Кодировка", "Расположение в коде"], rows)
