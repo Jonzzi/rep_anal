@@ -335,7 +335,9 @@ class SubsystemMapper:
             parent = str(Path(m).parent).replace("\\", "/")
             by_dir.setdefault(parent, []).append(m)
 
-        if len(by_dir) >= self.min_subsystems:
+        # Плоский репозиторий даёт один каталог «корень» — это не группировка.
+        # Требуем минимум два каталога, иначе идём по уровням графа.
+        if len(by_dir) >= max(2, self.min_subsystems):
             for parent, items in sorted(by_dir.items()):
                 key = parent if parent not in (".", "") else "корень"
                 groups[key] = items
@@ -345,6 +347,17 @@ class SubsystemMapper:
             for m in modules:
                 groups.setdefault(f"уровень {levels.get(m, 0)}", []).append(m)
             basis = "группировка по уровням зависимостей"
+
+        # Страховка: если групп всё равно меньше двух — делим крупнейшую.
+        while len(groups) < 2 and groups:
+            largest = max(groups, key=lambda k: len(groups[k]))
+            items = groups.pop(largest)
+            if len(items) < 2:
+                groups[largest] = items
+                break
+            mid = len(items) // 2
+            groups[f"{largest} (часть 1)"] = items[:mid]
+            groups[f"{largest} (часть 2)"] = items[mid:]
 
         keys = sorted(groups)
         while len(keys) > self.max_subsystems:
