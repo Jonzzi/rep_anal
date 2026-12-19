@@ -6,6 +6,15 @@ tables.py — детерминированные Markdown-таблицы из ф
 подсистем тоже детерминированы — их вычисляют dossier и subsystems по графу
 импортов, таблицы лишь отображают готовые признаки.
 
+Различие «не собиралось» и «собрано, но пусто» соблюдается во всех таблицах:
+пометка НЕ СОБИРАЛСЯ ставится только когда раздел досье действительно пуст.
+Если раздел собран, но конкретный срез пуст (нет манифестов зависимостей,
+не определены форматы, не разрешились файловые цели), формулировка описывает
+результат, а не отсутствие сбора.
+
+Конфигурация показывается указателем всех файлов и подробностями в пределах
+лимита: сплошной дамп параметров вытеснял из документа содержательные разделы.
+
 Справочники SECTION_LABELS / SECTION_TOOLS импортируются из dossier.py —
 единый источник истины для именования разделов и инструментов.
 """
@@ -31,6 +40,11 @@ DOC_CATEGORY_LABELS = {
 NOT_COLLECTED_NOTE = ("Раздел НЕ СОБИРАЛСЯ: сведений нет, а не «проверено — отсутствует». "
                       "Утверждения об отсутствии по этому разделу недостоверны.")
 
+# Лимиты подробностей конфигурации: указатель всех файлов идёт первым,
+# параметры раскрываются в пределах этих границ.
+CONFIG_MAX_ROWS_PER_FILE = 40
+CONFIG_MAX_FILES = 12
+
 
 def _escape(text: Any) -> str:
     s = "" if text is None else str(text)
@@ -52,6 +66,16 @@ def md_table(headers: Sequence[str], rows: Iterable[Sequence[Any]],
 def _not_collected(tool: str) -> str:
     """Единая формулировка для несобранного раздела."""
     return f"{NOT_COLLECTED_NOTE} Инструмент: `{tool}`."
+
+
+def _dataflow_collected(dossier) -> bool:
+    """
+    Собран ли раздел данных вообще. Пустой срез (форматы, кодировки, цели)
+    при собранном разделе не означает «не собиралось».
+    """
+    f = getattr(dossier, "dataflow", None)
+    return bool(f and (f.reads or f.writes or f.data_files
+                       or f.formats or f.encodings))
 
 
 # ── состав программы ─────────────────────────────────────────
@@ -133,17 +157,48 @@ def classes_table(dossier, limit: int = 80) -> str:
 
 # ── параметры конфигурации ───────────────────────────────────
 
-def configuration_tables(dossier, max_rows_per_file: int = 200,
-                         group_by_section: bool = True) -> str:
+def _config_file_rank(info: Dict[str, Any]) -> tuple:
     """
-    Значения показываются полностью. Параметры группируются по разделам
-    верхнего уровня, лимит поднят, усечение объявляет реальный объём.
+    Порядок раскрытия файлов: сначала файлы настроек, затем малая вложенность.
+    Без этого порядка лимит файлов отсекал .env и cfg/*, оставляя в документе
+    только примеры конфигураций из каталогов образцов.
+    """
+    path = str(info.get("path", ""))
+    low = path.lower()
+    named = 0 if any(k in low for k in ("config", "cfg", "settings", ".env")) else 1
+    return (named, path.count("/"), path)
+
+
+def configuration_tables(dossier,
+                         max_rows_per_file: int = CONFIG_MAX_ROWS_PER_FILE,
+                         group_by_section: bool = True,
+                         max_files: int = CONFIG_MAX_FILES) -> str:
+    """
+    Конфигурация показывается в два слоя: указатель ВСЕХ файлов (путь, формат,
+    число параметров), затем подробности по файлам в пределах лимита.
+
+    Прежний сплошной дамп на 52 файла × 200 строк давал порядка 120 тысяч
+    символов и вытеснял из документа содержательные разделы. Значения
+    показываются полностью; усечение объявляет реальный объём.
     """
     files = getattr(getattr(dossier, "datafiles", None), "files", []) or []
     if not files:
         return _not_collected("inspect_data_files")
-    blocks: List[str] = []
-    for info in files:
+
+    ordered = sorted(files, key=_config_file_rank)
+
+    def count_of(info: Dict[str, Any]) -> int:
+        return info.get("total_rows") or len(info.get("rows", []) or [])
+
+    total_params = sum(count_of(i) for i in files)
+    blocks: List[str] = [
+        f"Файлов данных: {len(files)}; параметров: {total_params}.",
+        md_table(["Файл", "Формат", "Параметров"],
+                 [[i["path"], i.get("format", "—"), count_of(i)] for i in ordered]),
+    ]
+
+    detailed = ordered[:max_files] if max_files and max_files > 0 else ordered
+    for info in detailed:
         rows = info.get("rows", []) or []
         total = info.get("total_rows", len(rows))
         title = f"{info['path']} — формат {info['format']}, параметров {total}"
@@ -164,17 +219,21 @@ def configuration_tables(dossier, max_rows_per_file: int = 200,
         tail = ""
         if total > len(shown):
             tail = (f"\n\nПоказано {len(shown)} из {total} параметров. "
-                    f"Полный перечень сохранён в досье; для документа отобраны "
-                    f"параметры верхних разделов.")
+                    f"Полный перечень сохранён в досье.")
         if info.get("error"):
             tail += f"\n\nПримечание: {info['error']}"
         blocks.append(f"{title}\n\n{body}{tail}")
+
+    if len(detailed) < len(files):
+        blocks.append(f"Подробно показаны {len(detailed)} из {len(files)} файлов "
+                      f"(приоритет — файлы настроек и малая вложенность). "
+                      f"Параметры остальных файлов сохранены в досье.")
     return "\n\n".join(blocks)
 
 
 def _grouped_parameter_tables(rows: List[Dict[str, Any]]) -> str:
     """
-    Группировка по разделу верхнего уровня: вместо сплошного дампа на 200 строк —
+    Группировка по разделу верхнего уровня: вместо сплошного дампа —
     несколько компактных таблиц с заголовками разделов.
     """
     groups: Dict[str, List[Dict[str, Any]]] = {}
@@ -261,8 +320,19 @@ def cli_arguments_table(dossier) -> str:
     выглядели неразличимыми дублями.
     """
     f = getattr(dossier, "interfaces", None)
-    if f is None or not f.cli:
+    if f is None:
         return _not_collected("inspect_interfaces")
+    if not f.cli:
+        # Раздел интерфейсов может быть собран (точки входа, контейнеры,
+        # манифесты), но без аргументов argparse — так бывает у проектов
+        # на FastAPI/Flask/Django и у сервисов с конфигурацией через файлы.
+        collected = bool(f.entries or f.manifests or f.containers)
+        if not collected:
+            return _not_collected("inspect_interfaces")
+        return ("Аргументы командной строки: точки входа в репозитории есть, "
+                "но вызовы `add_argument` среди изученных модулей не выявлены. "
+                "Возможно, параметры задаются через конфигурационные файлы "
+                "или переменные окружения, а не через argparse.")
 
     def rank(a):
         return (0 if a.get("primary") else (2 if a.get("utility") else 1),
@@ -283,8 +353,12 @@ def cli_arguments_table(dossier) -> str:
 
 def data_formats_table(dossier) -> str:
     f = getattr(dossier, "dataflow", None)
-    if f is None or not f.formats:
+    if f is None:
         return _not_collected("inspect_data_io")
+    if not f.formats:
+        if not _dataflow_collected(dossier):
+            return _not_collected("inspect_data_io")
+        return "Форматы файловых операций по изученным модулям не определены."
     rows = [[fmt, count] for fmt, count in
             sorted(f.formats.items(), key=lambda x: -x[1])]
     return md_table(["Формат", "Число обращений"], rows)
@@ -292,8 +366,13 @@ def data_formats_table(dossier) -> str:
 
 def encodings_table(dossier) -> str:
     f = getattr(dossier, "dataflow", None)
-    if f is None or not f.encodings:
+    if f is None:
         return _not_collected("inspect_data_io")
+    if not f.encodings:
+        if not _dataflow_collected(dossier):
+            return _not_collected("inspect_data_io")
+        return ("Кодировки в файловых операциях явно не заданы: "
+                "чтение и запись выполняются с кодировкой по умолчанию.")
     rows = [[enc, count] for enc, count in
             sorted(f.encodings.items(), key=lambda x: -x[1])]
     return md_table(["Кодировка", "Число обращений"], rows)
@@ -306,9 +385,7 @@ def io_operations_table(dossier, direction: str = "read", limit: int = 40) -> st
     ops = f.reads if direction == "read" else f.writes
     label = "Чтение" if direction == "read" else "Запись"
     if not ops:
-        collected = bool(f.reads or f.writes or f.data_files
-                         or f.formats or f.encodings)
-        if not collected:
+        if not _dataflow_collected(dossier):
             return f"{label}: {_not_collected('inspect_data_io')}"
         return (f"{label}: операции с определимыми файловыми целями "
                 f"среди изученных модулей не выявлены.")
@@ -327,8 +404,12 @@ def io_operations_table(dossier, direction: str = "read", limit: int = 40) -> st
 
 def data_files_table(dossier) -> str:
     f = getattr(dossier, "dataflow", None)
-    if f is None or not f.data_files:
+    if f is None:
         return _not_collected("inspect_data_io")
+    if not f.data_files:
+        if not _dataflow_collected(dossier):
+            return _not_collected("inspect_data_io")
+        return "Файлы данных среди изученных путей не выявлены."
     known = {i["path"]: i for i in
              getattr(getattr(dossier, "datafiles", None), "files", []) or []}
     rows = []
@@ -352,8 +433,8 @@ def doc_requirements_table(dossier) -> str:
         return _not_collected("read_docs")
     reqs = getattr(docs, "requirements", []) or []
     if not reqs:
-        return ("Документация собрана, но явных утверждений о требованиях "
-                "не извлечено. Требуется чтение документов целиком.")
+        return ("Проектная документация собрана; явные формулировки требований "
+                "к техническим средствам и условиям применения в ней не выделены.")
     rows = []
     for r in reqs:
         cat = DOC_CATEGORY_LABELS.get(str(r.get("category", "")),
@@ -451,14 +532,23 @@ def external_links_table(dossier) -> str:
 
 
 def dependencies_table(dossier) -> str:
+    """
+    Отсутствие манифеста — результат сбора, а не отсутствие сбора.
+    Прежняя пометка «Раздел НЕ СОБИРАЛСЯ» попадала в документ и утверждала,
+    что сведения не собирались, хотя инструмент отработал и манифестов нет.
+    """
     deps = getattr(dossier, "deps", {}) or {}
     if not deps:
-        return _not_collected("detect_dependencies")
+        return ("Манифест зависимостей (requirements.txt, pyproject.toml, "
+                "setup.py, setup.cfg, Pipfile) в корне репозитория не обнаружен. "
+                "Состав внешних библиотек определяется по импортам исходных текстов.")
     rows = []
     for fname, items in deps.items():
         for d in items:
             rows.append([d, fname])
-    return md_table(["Компонент", "Источник объявления"], rows)
+    return md_table(["Компонент", "Источник объявления"], rows,
+                    empty_note="Манифест зависимостей найден, но объявления "
+                               "зависимостей не разобраны.")
 
 
 def subsystems_table(dossier) -> str:
@@ -552,8 +642,7 @@ def _fallback_has_facts(dossier, kind: str) -> bool:
         f = getattr(dossier, "interfaces", None)
         return bool(f and (f.entries or f.cli or f.manifests or f.containers))
     if kind == "dataflow":
-        f = getattr(dossier, "dataflow", None)
-        return bool(f and (f.reads or f.writes or f.data_files))
+        return _dataflow_collected(dossier)
     if kind == "environment":
         f = getattr(dossier, "environment", None)
         return bool(f and (f.python or f.platforms or f.containers

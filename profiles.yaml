@@ -5,6 +5,12 @@
 #  в config.yaml. При отсутствии назначения применяется умолчание
 #  продукта (default_section_profile / plan_profile) или prose.
 #
+#  generate_docx — создаёт ли продукт печатную версию. Описание
+#      программы по ГОСТ идёт Заказчику в печать; README и код-ревью
+#      остаются Markdown-документами. Флаг влияет и на регистрацию
+#      собственных выводов: .docx исключается из анализа только
+#      для продуктов, которые его действительно создают.
+#
 #  required_facts — обязательные разделы досье для продукта.
 #      Пустой раздел означает «не собиралось», а не «проверено — нет».
 #      Исследователь добирает недостающие инструменты вместо завершения;
@@ -13,19 +19,35 @@
 #      interfaces, dataflow, environment, datafiles, documentation,
 #      subsystems, product_outputs, graph.
 #
+#      excerpts в перечне включает добор чтений тел модулей ядра
+#      (agent._queue_excerpt_reads). Без него агент заполняет остальные
+#      разделы и завершается, не прочитав ядро, — разделы о реализации
+#      остаются неуточнёнными.
+#
 #  needs: documentation — роли, которые физически не могут быть
 #      написаны из кода. Требования к техническим средствам, условия
 #      применения, назначение системы берутся из проектной документации
 #      (read_docs), а код служит для проверки реализации.
+#
+#  needs: graph — детерминированные связи модулей, состав ядра,
+#      standalone-утилиты и внешние библиотеки по модулям. Заменяет
+#      догадки модели о взаимодействиях и даёт имена библиотек даже
+#      тогда, когда манифест зависимостей в репозитории отсутствует.
+#
+#  Каталог вывода задаётся paths.output_dir в config.yaml (умолчание
+#  "docs"): output_file — имя файла внутри него, корневой README
+#  анализируемого репозитория не перезаписывается.
 # ═══════════════════════════════════════════════════════════════
 
 products:
 
   # ─────────────────────────────────────────────────────────────
-  #  Техническая документация (README.md)
+  #  Техническая документация (docs/README.md)
+  #  Адресат — разработчик, который будет запускать и дорабатывать.
   # ─────────────────────────────────────────────────────────────
   doc:
     output_file: "README.md"
+    generate_docx: false
     title: "Техническая документация"
     style_prompt: "prompts/doc_style.txt"
     plan_prompt: "prompts/plan_doc.txt"
@@ -45,37 +67,51 @@ products:
     required_facts:
       - interfaces          # способ вызова, точки входа
       - datafiles           # параметры настройки
+      - dataflow            # реальные операции чтения/записи
       - environment         # требования к окружению
       - documentation       # проектная документация как источник фактов
+      - excerpts            # тела модулей ядра: без них реализация не описана
 
-    required_roles: [overview, structure, architecture, dependencies, quickstart, configuration]
-    role_order: [overview, structure, architecture, dependencies, quickstart, configuration]
+    required_roles: [overview, structure, architecture, dependencies,
+                     quickstart, usage, configuration]
+    role_order: [overview, structure, architecture, dependencies,
+                 quickstart, usage, configuration]
 
     roles:
       overview:
         description: "Общее описание проекта, назначение и область применения"
-        needs: [documentation, modules, deps]
+        needs: [documentation, modules, deps, graph]
         min_chars: 400
         tables: [documentation]
       structure:
         description: "Структура репозитория, каталоги и ключевые файлы"
+        # Таблица классов убрана: перечень всех классов с длинными путями
+        # вытеснял описание каталогов, не добавляя понимания структуры.
         needs: [tree, modules]
         min_chars: 400
-        tables: [modules, classes]
+        tables: [modules]
       architecture:
         description: "Архитектура системы, взаимодействие компонентов, диаграмма классов"
-        needs: [modules, deps, documentation]
+        needs: [modules, subsystems, graph, documentation]
         min_chars: 500
+        tables: [subsystems, module_graph]
         mermaid: class_diagram
       dependencies:
         description: "Внешние зависимости и требования к окружению"
-        needs: [deps, environment, documentation]
+        # graph даёт имена библиотек по модулям, когда манифеста нет.
+        needs: [deps, environment, documentation, graph]
         min_chars: 300
         tables: [dependencies]
       quickstart:
-        description: "Инструкция по установке и первому запуску"
-        needs: [documentation, interfaces, deps]
-        min_chars: 300
+        description: "Установка и первый запуск: от подготовки окружения до первого результата"
+        needs: [documentation, interfaces, deps, excerpts]
+        min_chars: 400
+        tables: [entry_points, cli_arguments]
+      usage:
+        description: "Основные режимы использования: команды или запросы, параметры, примеры"
+        needs: [interfaces, excerpts, dataflow, documentation]
+        min_chars: 400
+        depends_on: [quickstart]
       configuration:
         description: "Параметры настройки и конфигурационные файлы"
         needs: [datafiles, documentation]
@@ -85,11 +121,11 @@ products:
     fallback_sections:
       - id: overview
         role: overview
-        title: "Общие сведения"
+        title: "Обзор проекта"
         goal: "Описание назначения проекта и области применения."
       - id: structure
         role: structure
-        title: "Структура проекта"
+        title: "Структура репозитория"
         goal: "Описание каталогов и ключевых файлов репозитория."
       - id: architecture
         role: architecture
@@ -97,22 +133,27 @@ products:
         goal: "Описание взаимодействия компонентов системы."
       - id: dependencies
         role: dependencies
-        title: "Зависимости"
-        goal: "Перечень внешних зависимостей и требований."
+        title: "Внешние зависимости и окружение"
+        goal: "Перечень внешних зависимостей и требований к окружению."
       - id: quickstart
         role: quickstart
-        title: "Быстрый старт"
-        goal: "Инструкция по установке и запуску."
+        title: "Установка и первый запуск"
+        goal: "Подготовка окружения, способ запуска, первый результат."
+      - id: usage
+        role: usage
+        title: "Использование"
+        goal: "Основные режимы работы, команды или запросы, примеры."
       - id: configuration
         role: configuration
-        title: "Настройка"
-        goal: "Описание параметров конфигурации."
+        title: "Конфигурация и параметры"
+        goal: "Описание параметров конфигурации и файлов настроек."
 
   # ─────────────────────────────────────────────────────────────
-  #  Код-ревью (CODE_REVIEW.md)
+  #  Код-ревью (docs/CODE_REVIEW.md)
   # ─────────────────────────────────────────────────────────────
   review:
     output_file: "CODE_REVIEW.md"
+    generate_docx: false
     title: "Отчёт код-ревью"
     style_prompt: "prompts/review_style.txt"
     plan_prompt: "prompts/plan_review.txt"
@@ -177,10 +218,11 @@ products:
 
   # ─────────────────────────────────────────────────────────────
   #  Описание программы по ГОСТ 19.402-78
-  #  (PROGRAM_DESCRIPTION.md + .docx)
+  #  (docs/PROGRAM_DESCRIPTION.md + .docx)
   # ─────────────────────────────────────────────────────────────
   soft_descr:
     output_file: "PROGRAM_DESCRIPTION.md"
+    generate_docx: true
     title: "Описание программы"
     style_prompt: "prompts/gost_style.txt"
     plan_prompt: "prompts/plan_soft_descr.txt"
@@ -198,8 +240,8 @@ products:
     default_section_profile: prose
 
     # Полный набор по ГОСТ: каждый раздел документа опирается
-    # на свой раздел свидетельств. product_outputs и graph НЕ входят:
-    # они заполняются конвейером до цикла агента и не бывают пустыми.
+    # на свой раздел свидетельств. product_outputs и graph заполняются
+    # конвейером до цикла агента и не бывают пустыми.
     required_facts:
       - interfaces          # § 5 Вызов и загрузка
       - dataflow            # § 6, 7 Входные и выходные данные
@@ -207,7 +249,7 @@ products:
       - environment         # § 4 Технические средства
       - documentation       # § 1, 2, 4 — невыводимо из кода
       - excerpts            # § 3.1, 3.2 — алгоритм и методы по коду
-      - product_outputs     # § 7 — выходные артефакты продукта (не из кода)
+      - product_outputs     # § 7 — выходные артефакты продукта
 
     required_roles:
       - general_info
@@ -288,6 +330,7 @@ products:
         depends_on: [invocation]
       output_data:
         description: "Характер, организация, формат и кодирование выходных данных"
+        # product_outputs первым: перечень артефактов идёт в начало контекста.
         needs: [product_outputs, dataflow, datafiles, modules, documentation]
         min_chars: 400
         tables: [outputs, data_formats]

@@ -18,12 +18,16 @@ dossier.py — детерминированный сбор фактов о ре�
                  функции уровня модуля отдельно от методов классов;
   documentation— проектная документация как источник требований, невыводимых
                  из кода (ядра CPU, память, ОС, МРД, порты, интеграции);
-  product_outputs — выходные артефакты продукта из профиля, не из анализа кода;
+  product_outputs — артефакты конвейера документирования из профиля продукта;
+                 производитель назван явно, чтобы при анализе постороннего
+                 репозитория они не приписывались описываемой программе;
   graph        — рёбра импортов, внешние библиотеки по модулям, уровни
                  зависимостей, ядро конвейера и standalone-утилиты.
 
 Пустой раздел означает «не собиралось», а не «проверено — нет»: полнота
-проверяется через has_facts() / missing() / completeness_note().
+проверяется через has_facts() / missing(). Пробелы объявляются оператору
+(completeness_note), но в контекст модели не подмешиваются: сообщение о
+нехватке данных модель пересказывает в разделе как мета-комментарий.
 
 prescan_python() — детерминированный обход AST без вызова LLM: освобождает шаги
 агента, которые раньше уходили на analyze_python по каждому модулю.
@@ -322,9 +326,10 @@ class DocsFacts:
 @dataclass
 class ProductOutputFacts:
     """
-    Выходные артефакты продукта: Markdown/DOCX-документы, манифесты и журналы
-    в var/. Источник — конфигурация профиля, а не анализ кода: собственные
-    выводы исключены из исследования, другого источника этих имён нет.
+    Артефакты, создаваемые конвейером документирования: документ описания,
+    его печатная версия (если продукт её создаёт), манифест и журналы в var/.
+    Источник — конфигурация профиля, а не анализ кода: собственные выводы
+    исключены из исследования, другого источника этих имён нет.
     """
     artifacts: List[Dict[str, Any]] = field(default_factory=list)
 
@@ -650,22 +655,33 @@ class Dossier:
 
     def fill_product_outputs(self, profile, work_dir: Path) -> None:
         """
-        Детерминированный перечень выходных артефактов из профиля продукта.
-        Вызывается в main.py после создания досье: это метаданные продукта,
-        известные из конфигурации, а не результат анализа кода.
+        Перечень артефактов, создаваемых конвейером документирования.
+        Вызывается в main.py после создания досье: это метаданные продукта
+        из конфигурации, а не результат анализа кода.
+
+        Печатная версия включается только если продукт её создаёт
+        (profile.generate_docx): для doc и review DOCX не формируется,
+        и перечислять его как артефакт нельзя.
+
+        Производитель назван явно. При анализе ПОСТОРОННЕГО репозитория эти
+        файлы принадлежат анализатору, а не описываемой программе: без
+        уточнения модель объявляла выходами чужой программы
+        PROGRAM_DESCRIPTION.docx и журналы конвейера.
         """
         arts: List[Dict[str, Any]] = []
         out_file = getattr(profile, "output_file", "") or ""
         if out_file:
             arts.append({"path": out_file, "format": "Markdown",
-                         "description": "основной документ продукта"})
-            docx = str(Path(out_file).with_suffix(".docx"))
-            arts.append({"path": docx, "format": "DOCX (ГОСТ 19.105-78)",
-                         "description": "печатная версия документа"})
+                         "description": "документ описания, формируемый конвейером "
+                                        "документирования"})
+            if getattr(profile, "generate_docx", True):
+                docx = str(Path(out_file).with_suffix(".docx"))
+                arts.append({"path": docx, "format": "DOCX (ГОСТ 19.105-78)",
+                             "description": "печатная версия документа описания"})
         work = Path(work_dir)
         for name, desc in (
-            ("manifest.json", "состояние сборки (план, секции, попытки)"),
-            ("llm_calls.jsonl", "журнал вызовов LLM (метрики, профили)"),
+            ("manifest.json", "состояние сборки документа (план, секции, попытки)"),
+            ("llm_calls.jsonl", "журнал вызовов языковой модели (метрики, профили)"),
             ("explorer.log", "журнал исследования репозитория"),
             ("planner.log", "журнал планирования документа"),
             ("subsystems.log", "журнал построения карты подсистем"),
@@ -695,7 +711,8 @@ class Dossier:
             return bool(f.entries or f.cli or f.manifests or f.containers)
         if kind == "dataflow":
             f = self.dataflow
-            return bool(f.reads or f.writes or f.data_files or f.formats)
+            return bool(f.reads or f.writes or f.data_files
+                        or f.formats or f.encodings)
         if kind == "environment":
             f = self.environment
             return bool(f.python or f.platforms or f.containers or f.network
@@ -723,8 +740,12 @@ class Dossier:
 
     def completeness_note(self, required: Iterable[str]) -> str:
         """
-        Явное предупреждение для контекста секции: по пустым разделам
-        утверждения об отсутствии недостоверны.
+        Диагностика полноты для оператора и отчётов (main.py, agent.py).
+
+        В контекст секции НЕ подмешивается: сообщение о нехватке данных модель
+        пересказывает в разделе как «В предоставленных фактах нет данных…».
+        Ложные утверждения об отсутствии ловят planner.reject_absence_claims
+        и validation._check_absence — детерминированно, без участия модели.
         """
         gaps = self.missing(required)
         if not gaps:
@@ -780,8 +801,11 @@ class Dossier:
         if used + len(tail) + 1 <= max_chars:
             lines.append(tail)
             used += len(tail) + 1
-        caveat = "Перечень отражает изученную часть репозитория."
-
+        # Инвентарь — указатель источников. Без этого уточнения модель
+        # принимала перечень файлов за предмет описания и составляла
+        # каталог модулей в разделе о технических средствах.
+        caveat = ("Перечень отражает изученную часть репозитория; "
+                  "это указатель источников, а не предмет описания.")
         if used + len(caveat) + 1 <= max_chars:
             lines.append(caveat)
         return "\n".join(lines)
@@ -881,10 +905,15 @@ class Dossier:
         return ""
 
     def _render_product_outputs(self, budget: int) -> str:
+        """
+        Артефакты конвейера с явным производителем и правилом разграничения:
+        выходные данные описываемой программы берутся из её операций записи,
+        а не из этого перечня.
+        """
         arts = self.product_outputs.artifacts
         if not arts:
             return ""
-        lines, used = ["ВЫХОДНЫЕ АРТЕФАКТЫ ПРОДУКТА:"], 30
+        lines, used = ["АРТЕФАКТЫ КОНВЕЙЕРА ДОКУМЕНТИРОВАНИЯ:"], 38
 
         def add(ln: str) -> bool:
             nonlocal used
@@ -903,6 +932,9 @@ class Dossier:
                 ln += f" — {desc}"
             if not add(ln):
                 break
+        add("Правило: перечисленные файлы создаёт конвейер документирования. "
+            "Выходные данные описываемой программы определяются её собственными "
+            "операциями записи, а не этим перечнем.")
         return "\n".join(lines)
 
     def _render_graph(self, budget: int) -> str:
@@ -1649,16 +1681,13 @@ class DossierBuilder:
                 anchor = f"; def {m.functions[0].name} @L{m.functions[0].line}"
             mark = " [утилита вне ядра]" if m.path in gf.utilities else ""
             ln = f"- {m.path}: {m.loc} строк, {m.composition()}{anchor}{mark}"
-
             if used + len(ln) > max_chars:
                 lines.append("- … и ещё модулей (полные факты в досье)")
                 break
             lines.append(ln)
             used += len(ln)
-
         lines.append("Дальше читай конкретные участки кода (read_file с start_line/end_line) "
                      "и проектную документацию (read_docs).")
-
         return "\n".join(lines)
 
     def build(self) -> Dossier:

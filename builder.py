@@ -2,7 +2,8 @@
 builder.py — генерация секций.
 
 Порядок генерации топологический по depends_on ролей; порядок в документе
-задаётся планом. Выжимки передаются от ВСЕХ готовых секций.
+задаётся планом. Выжимки готовых секций передаются ролям, которые от них
+зависят: перечень берётся из depends_on, а не из списка имён ролей.
 
 Лестница повторов:
   initial → thinking_off / validation_retry / truncation_retry / degen_retry → TODO.
@@ -16,11 +17,15 @@ builder.py — генерация секций.
 профиль восстановления действует только на один вызов и не протекает на все
 последующие секции сборки.
 
-Эшелон 4 — детерминированный линтер:
+Детерминированный линтер:
   Перед валидацией тело секции проходит через strip_meta_leaks (validation.py),
   который вырезает завершающие абзацы с мета-утечками — фразами, где модель
   комментирует полноту предоставленных ей фактов. Если мета-утечка осталась в
   середине текста, секция отклоняется и уходит в validation_retry с подсказкой.
+
+Требования к объёму передаются модели явно: шаблон секции вставляется как
+текст без рендеринга, поэтому число из {{min_chars}} до модели не доходит.
+В промпт подставляется тот же минимум, который проверяет валидатор.
 """
 from __future__ import annotations
 
@@ -198,12 +203,14 @@ class SectionBuilder:
             needs, max_chars=self.section_max_chars,
             focus_files=focus_files, orientation_chars=self.orientation_chars,
             chunks_per_file=self.chunks_per_file)
-        digest = self._problems_digest(done_bodies, spec.role)
+        digest = self._problems_digest(done_bodies, spec, policy)
         style = self._load_prompt(profile.style_prompt)
         section_tpl = self._load_prompt(profile.section_prompt)
 
+        # effective_spec, а не spec: минимум в промпте должен совпадать
+        # с минимумом, который проверяет валидатор.
         user_prompt = self._build_user_prompt(
-            spec, profile, context, digest, section_tpl, citations)
+            effective_spec, profile, context, digest, section_tpl, citations)
 
         messages: List[Dict[str, str]] = [
             {"role": "system", "content": style},
@@ -589,8 +596,8 @@ class SectionBuilder:
         body = normalize_body(
             res.text, spec.title,
             heading_base_level=getattr(spec, "heading_base_level", 3))
-        # Эшелон 4: вырезаем завершающие абзацы с мета-утечками,
-        # чтобы не тратить повторный вызов модели на их удаление.
+        # Вырезаем завершающие абзацы с мета-утечками, чтобы не тратить
+        # повторный вызов модели на их удаление.
         body, stripped = strip_meta_leaks(body)
         if stripped:
             console.print(f"   [dim]вырезано абзацев с мета-утечками: {stripped}[/dim]")
@@ -622,6 +629,7 @@ class SectionBuilder:
             f"ПРОДУКТ: {profile.title}",
             f"СЕКЦИЯ: {spec.title}",
             f"РОЛЬ: {spec.role}",
+            f"МИНИМАЛЬНЫЙ ОБЪЁМ: {spec.min_chars} символов связного текста",
         ]
         if spec.goal:
             parts.append(f"ЦЕЛЬ: {spec.goal}")
@@ -629,18 +637,35 @@ class SectionBuilder:
             parts.append("ТРЕБОВАНИЕ: каждая проблема должна содержать ссылку на код "
                          "(file.py:строка или file.py, строки N–M).")
         if digest:
-            parts.append(f"ВЫЖИМКИ ГОТОВЫХ ПРОБЛЕМНЫХ СЕКЦИЙ:\n{digest}")
+            parts.append("ВЫЖИМКИ ГОТОВЫХ СЕКЦИЙ (опирайся, не пересказывай):\n"
+                         + digest)
         parts.append(f"ФАКТЫ О РЕПОЗИТОРИИ:\n{context}")
         if template:
             parts.append(f"ШАБЛОН ОТВЕТА:\n{template}")
         return "\n\n".join(parts)
 
     def _problems_digest(self, done_bodies: Dict[str, str],
-                         current_role: str) -> str:
-        if current_role not in ("summary", "recommendations"):
+                         spec: SectionSpec, policy: Any) -> str:
+        """
+        Выжимки готовых секций для ролей, которые от них зависят.
+
+        Перечень зависимостей берётся из depends_on плана или политики роли,
+        а не из жёсткого списка имён: новые роли review и doc подключаются
+        без правки этого метода. Отбор точный по идентификаторам секций;
+        если идентификаторы не совпали с ролями, берутся все готовые секции
+        (в топологическом порядке они уже включают зависимости).
+        """
+        deps = list(getattr(spec, "depends_on", None)
+                    or getattr(policy, "depends_on", None) or [])
+        if not deps:
             return ""
+
+        picked = {sid: body for sid, body in done_bodies.items() if sid in deps}
+        if not picked:
+            picked = dict(done_bodies)
+
         lines = []
-        for sid, body in done_bodies.items():
+        for sid, body in picked.items():
             text = body.strip()
             if not text or text.startswith("> **TODO:**"):
                 continue

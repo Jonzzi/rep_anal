@@ -6,8 +6,8 @@
 # n_ctx: 245760
 
 llm:
-  api_url: "http://127.0.0.1:1337/v1"
-  model: "mradermacher/Qwen3_5-9B-Coder_IQ4_XS"
+  api_url: "http://10.22.219.41:9931/v1"
+  model: "llama_cpp_local"
   api_key: "sk-no-key"            # для локальной службы не проверяется
   stream: true
   show_tokens: false
@@ -15,9 +15,9 @@ llm:
   read_timeout_s: 1200            # чтение без лимита (потоковая генерация)
   max_retries: 3
   retry_backoff_s: 1.5
-  temperature: 0.2                # базовая; профили переопределяют
+  temperature: 0.6                # базовая; профили переопределяют
   repeat_penalty: 1.1             # мягкий; frequency/presence НЕ задавать
-  n_ctx: 168300                    # из llm_probe.py → /props → n_ctx
+  n_ctx: 131072                    # из llm_probe.py → /props → n_ctx
   reserve_tokens: 512             # запас под системные токены
   profiles_enabled: true          # false или --no-llm-profiles отключает
   profiles_verbose: false         # true — печатать профиль каждого вызова
@@ -25,32 +25,32 @@ llm:
   budgets:
     tool_call: 2048
     plan: 2048
-    section: 6144
+    section: 65536
 
   profiles:
     structured:
-      max_tokens: 2048
+      max_tokens: 32768
       temperature: 0.1
       thinking: false
       description: "Выбор инструмента, JSON-план, карта подсистем"
     prose:
-      max_tokens: 6144
+      max_tokens: 32768
       temperature: 0.2
       thinking: false
       description: "Описательные секции документации"
     synthesis:
-      max_tokens: 2048
+      max_tokens: 4096
       temperature: 0.1
       thinking: false
       description: "Общая оценка и рекомендации по готовым выжимкам"
     analysis:
-      max_tokens: 12000
+      max_tokens: 32768
       temperature: 0.6
       thinking: true
       recovery_profile: analysis_plain   # пара для ступени thinking_off
       description: "Разбор проблем; назначается роли после замера L4"
     analysis_plain:
-      max_tokens: 12000
+      max_tokens: 32768
       temperature: 0.6
       thinking: false
       description: "Разбор проблем без размышления (ступень восстановления)"

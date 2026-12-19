@@ -16,13 +16,20 @@ WriteFileTool отсутствует: запись файлов — ответс
   от функций уровня модуля; признаки dataclass/enum объясняют отсутствие
   методов и снимают ложный вывод «незавершённая реализация».
 
+Поиск:
+  grep принимает и каталог, и конкретный файл. Обход rglob("*.py") по файлу
+  не даёт ничего — поэтому поиск с path='main.py' раньше всегда возвращал
+  «не найден», и агент перебирал паттерны вслепую, сжигая шаги.
+
 Исключения:
   применяются ПО ОТНОСИТЕЛЬНОМУ ПУТИ, а не по базовому имени. EXCLUDE_PATHS
   пуст по умолчанию и заполняется через register_exclude_path() из main.py
   фактическими путями собственных выводов. Корневой README.md анализируемого
   репозитория остаётся видимым; каталог docs не исключён целиком — там лежит
-  проектная документация. Из фактов исключены инструкции модели (prompts/),
-  служебные заметки, отладочные отчёты и файлы блокировок.
+  проектная документация. Каталог .docs исключён оператором намеренно:
+  это рабочие материалы, а не документация анализируемого изделия.
+  Из фактов исключены инструкции модели (prompts/), служебные заметки,
+  отладочные отчёты и файлы блокировок.
 
 Качество свидетельств:
   - требования из документации категорируются по ключевым словам, границы
@@ -36,7 +43,9 @@ WriteFileTool отсутствует: запись файлов — ответс
     сохраняется — p.read_text(encoding=…) есть файловая операция, даже
     когда имя файла задано переменной и статически не разрешается;
   - значения конфигурации показываются как есть; маскировка возможна только
-    по явному перечню имён через set_mask_keys().
+    по явному перечню имён через set_mask_keys();
+  - структура файлов данных отдаётся указателем всех файлов, подробности —
+    в пределах бюджета наблюдения; полный перечень остаётся в JSON досье.
 
 Предупреждение о большом чтении выполняется в agent.py (_warn_large_read)
 до вызова инструмента — здесь его нет намеренно.
@@ -53,10 +62,12 @@ JSON_MARKER = "\n@@JSON@@ "
 
 # Каталоги, не относящиеся к исходникам и документации проекта.
 # 'docs' здесь НЕТ намеренно: там лежит проектная документация.
+# '.docs' исключён оператором: рабочие материалы, не документация изделия.
 SKIP_DIRS = {".git", "__pycache__", ".venv", "venv", "node_modules",
              ".idea", ".vscode", "var", ".pytest_cache", ".mypy_cache",
              "site-packages", "dist", "build", ".tox", ".eggs",
-             ".old", "old", "archive", "deprecated", "legacy"}
+             ".old", "old", "archive", "deprecated", "legacy",
+             ".docs"}
 
 # Исключения ПО ПУТИ (относительно корня репозитория), а не по имени.
 # Пусто по умолчанию: заполняется из main.py через register_exclude_path().
@@ -101,7 +112,16 @@ def split_observation(obs: str) -> tuple[str, Optional[Dict]]:
 
 
 def _norm(path: Any) -> str:
-    return str(path).replace("\\", "/").strip().lstrip("./")
+    """
+    Нормализация пути: разделители к '/' и снятие префикса './'.
+    lstrip('./') снимал ведущую точку у имён '.docs', '.env', '.dev132' —
+    путь превращался в 'docs/...', 'env', 'dev132/...' и переставал
+    совпадать с перечнем исключений.
+    """
+    s = str(path).replace("\\", "/").strip()
+    while s.startswith("./"):
+        s = s[2:]
+    return s
 
 
 def register_exclude_path(rel_path: str) -> None:
@@ -248,8 +268,20 @@ class ReadFileTool(Tool):
 
 
 class GrepTool(Tool):
+    """
+    Поиск по регулярному выражению.
+
+    path может быть каталогом (обход *.py внутри) или конкретным файлом
+    (поиск в нём, любое текстовое расширение). Обход rglob по файлу не даёт
+    ничего — без этой ветки поиск с path='main.py' всегда возвращал
+    «не найден», и агент перебирал паттерны вслепую.
+    """
     name = "grep"
-    description = "Поиск regex в Python-файлах. Args: pattern (str), path (str, default '.')"
+    description = ("Поиск regex. Args: pattern (str), path (str, default '.'). "
+                   "path — каталог (обходятся *.py внутри) или конкретный файл "
+                   "(поиск в нём, любое текстовое расширение).")
+    MAX_HITS_PER_FILE = 5
+    MAX_FILES_SHOWN = 40
 
     async def execute(self, pattern: str, path: str = ".") -> str:
         root = self._resolve(path)
@@ -257,27 +289,47 @@ class GrepTool(Tool):
             rx = re.compile(pattern, re.IGNORECASE)
         except re.error as e:
             return f"❌ Некорректный regex: {e}"
-        hits, out = [], []
-        for f in sorted(root.rglob("*.py")):
-            if is_excluded(f):
-                continue
+
+        if root.is_file():
+            if is_excluded(root):
+                return f"❌ Путь исключён из анализа: {self._rel(root)}"
+            targets = [root]
+        elif root.is_dir():
+            targets = [f for f in sorted(root.rglob("*.py")) if not is_excluded(f)]
+        else:
+            return f"❌ Путь не найден: {path}"
+
+        hits: List[Dict[str, Any]] = []
+        out: List[str] = []
+        scanned = 0
+        shown_files = 0
+        for f in targets:
             try:
                 lines = self._read(f).splitlines()
             except Exception:
                 continue
+            scanned += 1
             local = [(i, ln.strip()) for i, ln in enumerate(lines, 1) if rx.search(ln)]
             if not local:
                 continue
             rel = self._rel(f)
-            out.append(f"\n{rel}:")
-            for i, ln in local[:5]:
-                out.append(f"  Строка {i}: {ln}")
+            for i, ln in local:
                 hits.append({"path": rel, "line": i, "text": ln})
-            if len(local) > 5:
-                out.append(f"  ... и ещё {len(local) - 5}")
+            if shown_files < self.MAX_FILES_SHOWN:
+                out.append(f"\n{rel}:")
+                for i, ln in local[:self.MAX_HITS_PER_FILE]:
+                    out.append(f"  Строка {i}: {ln}")
+                if len(local) > self.MAX_HITS_PER_FILE:
+                    out.append(f"  ... и ещё {len(local) - self.MAX_HITS_PER_FILE}")
+                shown_files += 1
+
+        scope = self._rel(root)
         if not hits:
-            return f"Паттерн '{pattern}' не найден"
-        return attach_data("Найдено:" + "\n".join(out),
+            return (f"Паттерн '{pattern}' не найден "
+                    f"(область: {scope}, просмотрено файлов: {scanned})")
+        header = (f"Найдено совпадений: {len(hits)} "
+                  f"(область: {scope}, просмотрено файлов: {scanned}):")
+        return attach_data(header + "\n".join(out),
                            {"kind": "grep", "pattern": pattern, "hits": hits})
 
 
@@ -838,7 +890,6 @@ class InspectDataIOTool(Tool):
                 # Гейт по имени функции: только файловые операции.
                 if short not in self.READ_FUNCS and short not in self.WRITE_FUNCS:
                     continue
-
                 target = self._target_hint(call)
                 enc = _const_str(_kwarg(call, "encoding"))
                 if enc:
@@ -855,12 +906,10 @@ class InspectDataIOTool(Tool):
                     is_write = any(m in mode for m in "waxWAX+")
                 else:
                     is_write = short in self.WRITE_FUNCS
-
                 # Цель очищается, но операция сохраняется: имя файла может
                 # быть задано переменной и статически не разрешаться.
                 if target is not None and not _meaningful_io_target(target):
                     target = ""
-
                 entry = {"path": rel, "line": call.lineno, "call": fname,
                          "target": (target or "")[:160],
                          "encoding": (enc or "")[:32],
@@ -1091,6 +1140,7 @@ DOC_PATTERNS = ("*.md", "*.markdown", "*.rst", "*.txt")
 DOC_PRIORITY_NAMES = ("readme", "описание", "руководство", "применени",
                       "требован", "архитектур", "install", "deployment",
                       "разверт", "эксплуатац", "specification", "тз", "design")
+# '.docs' сюда НЕ входит: каталог исключён оператором (см. SKIP_DIRS).
 DOC_ROOT_DIRS = ("docs", "doc", "documentation", "design")
 DOC_MAX_CHARS_PER_FILE = 6000
 DOC_MAX_FILES = 25
@@ -1165,6 +1215,9 @@ def _classify_net(dotted: str) -> Optional[str]:
 #   - произвольный текст без признаков пути.
 # Порядок проверок важен: путь и расширение проверяются ДО цепочки
 # идентификаторов, иначе «config.yaml» был бы принят за атрибут.
+#
+# Отброшенная цель НЕ удаляет операцию: вызов прошёл гейт по имени функции,
+# значит это файловая операция; в таблице цель показывается прочерком.
 _IO_JUNK = re.compile(r"^[\W_]+$")
 _IO_IDENT_CHAIN = re.compile(r"^[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*$")
 _IO_MARKUP = re.compile(r"\[/?[a-zA-Z][a-zA-Z0-9 _#=:,.]*\]")
@@ -1173,7 +1226,8 @@ _IO_REGEXY = re.compile(r"[$^]|\(\?|\[\^")
 _IO_FILE_EXT = re.compile(
     r"\.(yaml|yml|json|jsonl|toml|ini|cfg|conf|properties|env|md|markdown|"
     r"rst|txt|py|pyc|pyo|docx|doc|pdf|csv|tsv|xml|html|htm|log|lock|svg|"
-    r"png|jpg|jpeg|gif|whl|gz|zip)$", re.IGNORECASE)
+    r"png|jpg|jpeg|gif|whl|gz|zip|"
+    r"pth|pt|joblib|pkl|pickle|onnx)$", re.IGNORECASE)
 
 
 def _meaningful_io_target(t: str) -> bool:
@@ -1217,7 +1271,7 @@ class ReadDocsTool(Tool):
         """
         Документацией считаются файлы корня и каталогов документации.
         Инструкции модели (prompts/), тесты и примеры исключаются, как и
-        собственные выводы конвейера и служебные заметки.
+        собственные выводы конвейера, служебные заметки и каталог .docs.
         """
         if not f.is_file() or is_excluded(f) or is_artifact(f):
             return False
@@ -1461,6 +1515,9 @@ MAX_ROWS_PER_FILE = 400
 ROWS_SHOWN = 40
 SCALAR_LIST_LIMIT = 8
 VALUE_STR_LIMIT = 120
+# Бюджет человекочитаемой части: указатель всех файлов идёт первым,
+# подробности — пока хватает места. Полный перечень остаётся в JSON досье.
+DATAFILES_HUMAN_MAX_CHARS = 12000
 
 
 def _type_name(value: Any) -> str:
@@ -1526,6 +1583,16 @@ def _format_value(value: Any) -> str:
 
 
 class InspectDataFilesTool(Tool):
+    """
+    Структура файлов данных.
+
+    Наблюдение строится в два слоя: сначала компактный указатель ВСЕХ файлов
+    (путь, формат, число параметров), затем подробности по файлам, пока
+    хватает бюджета. Прежний порядок начинался с 40 строк первого файла:
+    при 52 файлах наблюдение вырастало до 97K символов, а окно агента — 4K,
+    и списка остальных файлов агент не видел вовсе. JSON досье при этом
+    всегда полный.
+    """
     name = "inspect_data_files"
     description = ("Структура файлов данных (YAML, JSON, TOML, INI, .env): "
                    "путь параметра, тип, значение, назначение из комментария. "
@@ -1562,19 +1629,34 @@ class InspectDataFilesTool(Tool):
         if not files:
             return attach_data("⚠️ Файлы данных с разбираемой структурой не найдены",
                                {"kind": "datafiles", "files": []})
+
         out = [f"СТРУКТУРА ФАЙЛОВ ДАННЫХ ({len(files)}):"]
         for info in files:
-            out.append(f"\n{info['path']} — {info['format']}, "
-                       f"параметров: {info['total_rows']}")
+            out.append(f"- {info['path']} — {info['format']}, "
+                       f"параметров {info['total_rows']}")
+        used = sum(len(x) + 1 for x in out)
+
+        detailed = 0
+        for info in files:
+            if used >= DATAFILES_HUMAN_MAX_CHARS:
+                break
+            block = [f"\n{info['path']} — {info['format']}, "
+                     f"параметров: {info['total_rows']}"]
             if info.get("error"):
-                out.append(f"  ⚠ разбор: {info['error']}")
+                block.append(f"  ⚠ разбор: {info['error']}")
             for r in info["rows"][:ROWS_SHOWN]:
                 val = f" = {r['value']}" if r["value"] else ""
                 desc = f" — {r['desc']}" if r["desc"] else ""
-                out.append(f"  • {r['key']} ({r['type']}){val}{desc}")
+                block.append(f"  • {r['key']} ({r['type']}){val}{desc}")
             if info["total_rows"] > ROWS_SHOWN:
-                out.append(f"  … и ещё {info['total_rows'] - ROWS_SHOWN} параметров "
-                           f"(полный перечень в досье)")
+                block.append(f"  … и ещё {info['total_rows'] - ROWS_SHOWN} параметров "
+                             f"(полный перечень в досье)")
+            out += block
+            used += sum(len(x) + 1 for x in block)
+            detailed += 1
+        if detailed < len(files):
+            out.append(f"\nПодробности показаны по {detailed} из {len(files)} файлов; "
+                       f"полные параметры всех файлов — в приложенном JSON досье.")
         return attach_data("\n".join(out), {"kind": "datafiles", "files": files})
 
     # ── разбор одного файла ──────────────────────────────────

@@ -1,5 +1,5 @@
 """
-main.py — единый оркестратор конвейера (этапы 7–8, 14, P1–P2, правки 4–5, уровень 1).
+main.py — единый оркестратор конвейера.
 
 Запуск:
     python main.py [repo_path] [--product KEY [KEY ...]] [--reexplore] [--force]
@@ -9,39 +9,30 @@ main.py — единый оркестратор конвейера (этапы 7
                    [--run-tag NAME]
 
 Без --product выводится нумерованный перечень режимов и ожидается ввод оператора.
+
 Кэш изолирован по анализируемому репозиторию: var/<имя>-<хэш пути>/.
-После сборки Markdown автоматически конвертируется в DOCX.
+
+Печатная версия (DOCX) формируется только для продуктов с generate_docx:
+описание программы по ГОСТ идёт Заказчику в печать, README и код-ревью
+остаются Markdown-документами. Собственные выводы регистрируются как
+исключения ПО ОТНОСИТЕЛЬНОМУ ПУТИ и только те, что продукт действительно
+создаёт, — каталог docs внешнего репозитория остаётся видимым.
 
 Порядок обёрток LLM-клиента: httpx → телеметрия → профили.
 Профиль подменяет параметры запроса первым, телеметрия записывает фактические.
-Вид вызова передаётся явно через CallContext.
+Вид вызова передаётся явно через CallContext; телеметрия привязывается
+к резолверу профилей (bind_resolver), чтобы в журнале отражалось, применён
+ли профиль фактически и был ли он принудительным.
 
-ПРАВКА 4: телеметрия привязывается к резолверу профилей (bind_resolver), чтобы
-в журнале отражалось, применён ли профиль фактически и был ли он принудительным.
+Каждый запуск продукта получает собственный идентификатор прогона:
+он и метка (--run-tag) попадают в журнал, печатаются в шапке и в итоге.
 
-ПРАВКА 5: каждый запуск продукта получает собственный идентификатор прогона.
-Идентификатор и метка (--run-tag) попадают в журнал, печатаются в шапке и в итоге.
+Полнота свидетельств: required_facts продукта передаются исследователю,
+пробелы объявляются перед планированием и в итоге прогона. Пригодность
+(usable) и полнота (complete) разделены — неполное досье допускается
+к работе, но с пометкой в результате.
 
-ПРАВКИ УРОВНЯ 1 — качество свидетельств:
-  1.2 required_facts продукта передаются исследователю; полнота досье проверяется
-      перед планированием. Пробелы объявляются явно: пустой раздел означает
-      «не собиралось», а не «проверено — нет». Пригодность (usable) и полнота
-      (complete) разделены: неполное досье допускается к работе, но с пометкой
-      в результате и в итоге прогона.
-  1.3 Инструменты создаются единой фабрикой build_tools(cfg) — read_docs попадает
-      к агенту автоматически.
-  Предскан AST выполняется внутри Explorer до цикла агента и освобождает шаги.
-
-СВЕДЕНИЕ ПРАВОК (устранение разъездов):
-  Б1 register_own_outputs регистрирует собственные выводы ПО ОТНОСИТЕЛЬНОМУ ПУТИ
-     (docs/README.md), а не по базовому имени. Прежняя регистрация имён убивала
-     README.md любого анализируемого репозитория — главный документ внешнего
-     проекта. Каталог вывода берётся из paths.output_dir (умолчание "docs").
-  Н6 Строка идентичности прогона печатается с разметкой, а не с markup=False —
-     теги [bold] больше не выводятся буквально.
-  Дубль лога финализации устранён: строка печатается один раз, в finally.
-  Отмена посторонних задач при таймауте закрытия клиента удалена: она отменяла
-     задачи всего event loop, а не только операции httpx.
+Предскан AST выполняется внутри Explorer до цикла агента и освобождает шаги.
 """
 from __future__ import annotations
 
@@ -79,7 +70,6 @@ DEFAULT_OUTPUT_DIR = "docs"
 
 # ── вспомогательное отображение ──────────────────────────────
 
-
 def status_text(value: Any) -> str:
     """
     Приводит статус к строке значения. BuildStatus — миксин (str, Enum),
@@ -99,12 +89,20 @@ def status_mark(status: str) -> str:
 
 def product_required_facts(profile: ProductProfile) -> List[str]:
     """
-    Правка 1.2: обязательные разделы досье для продукта.
-    Источник — profiles.yaml (required_facts). Если поле не задано,
-    возвращается пустой список и действует умолчание исследователя.
+    Обязательные разделы досье для продукта. Источник — profiles.yaml
+    (required_facts). Если поле не задано, возвращается пустой список
+    и действует умолчание исследователя.
     """
     raw = getattr(profile, "required_facts", None) or []
     return [str(x) for x in raw]
+
+
+def product_generates_docx(profile: ProductProfile) -> bool:
+    """
+    Создаёт ли продукт печатную версию. Умолчание True — прежнее поведение
+    для профилей, где поле не задано. README и код-ревью остаются Markdown.
+    """
+    return bool(getattr(profile, "generate_docx", True))
 
 
 def output_dir_of(cfg: Dict[str, Any]) -> str:
@@ -116,12 +114,13 @@ def output_dir_of(cfg: Dict[str, Any]) -> str:
 def register_own_outputs(profiles: Dict[str, ProductProfile],
                          output_dir: str = DEFAULT_OUTPUT_DIR) -> List[str]:
     """
-    Правка 1.3 + Б1: каталог docs больше не исключён целиком — иначе проектная
-    документация внешних репозиториев невидима. Исключаются ТОЛЬКО собственные
-    выводы, и притом по относительному пути, а не по базовому имени.
+    Регистрация собственных выводов конвейера как исключений из анализа.
 
-    register_exclude_path отвергает голое имя без разделителя: это защита
-    от возврата к глобальному исключению README.md.
+    Каталог docs не исключён целиком — иначе проектная документация внешних
+    репозиториев невидима. Исключаются ТОЛЬКО файлы, которые продукт
+    действительно создаёт, и притом по относительному пути, а не по базовому
+    имени: register_exclude_path отвергает голое имя без разделителя.
+    Печатная версия регистрируется только для продуктов с generate_docx.
     """
     registered: List[str] = []
     out = output_dir.strip("/")
@@ -129,7 +128,10 @@ def register_own_outputs(profiles: Dict[str, ProductProfile],
         name = Path(str(getattr(p, "output_file", "") or "")).name
         if not name:
             continue
-        for candidate in (name, Path(name).with_suffix(".docx").name):
+        candidates = [name]
+        if product_generates_docx(p):
+            candidates.append(Path(name).with_suffix(".docx").name)
+        for candidate in candidates:
             rel = f"{out}/{candidate}"
             register_exclude_path(rel)
             registered.append(rel)
@@ -138,9 +140,9 @@ def register_own_outputs(profiles: Dict[str, ProductProfile],
 
 # ── валидация конфигурации ───────────────────────────────────
 
-
 def validate_config(cfg: Dict[str, Any]) -> List[str]:
     errors: List[str] = []
+
     llm = cfg.get("llm")
     if not isinstance(llm, dict):
         errors.append("Отсутствует или некорректна секция 'llm'")
@@ -178,13 +180,21 @@ def validate_config(cfg: Dict[str, Any]) -> List[str]:
     if not isinstance(agent_cfg, dict):
         errors.append("Отсутствует или некорректна секция 'agent'")
     else:
-        # Правки уровней 0–1: проверка типов новых ручек
+        # Целочисленные ручки исследователя, включая адаптивный лимит шагов,
+        # размер добора фрагментов и порог блокировки безрезультатных поисков.
         for key in ("max_steps", "max_observation_chars", "warn_large_read_threshold",
-                    "inventory_chars", "max_completion_rounds"):
+                    "inventory_chars", "max_completion_rounds", "max_steps_cap",
+                    "excerpt_dobor_modules", "excerpt_dobor_lines",
+                    "max_grep_failures"):
             if key in agent_cfg and not isinstance(agent_cfg[key], int):
                 errors.append(f"agent.{key} должен быть целым")
+        # Добавочных шагов на модуль может быть дробным числом
+        spm = agent_cfg.get("steps_per_module")
+        if spm is not None and (isinstance(spm, bool)
+                                or not isinstance(spm, (int, float))):
+            errors.append("agent.steps_per_module должен быть числом")
         for key in ("dedupe_calls", "allow_deferred_queue", "verbose_steps",
-                    "prescan_ast", "force_completion"):
+                    "prescan_ast", "force_completion", "adaptive_steps"):
             if key in agent_cfg and not isinstance(agent_cfg[key], bool):
                 errors.append(f"agent.{key} должен быть логическим")
         mask = agent_cfg.get("mask_config_keys")
@@ -209,6 +219,7 @@ def validate_config(cfg: Dict[str, Any]) -> List[str]:
         errors.append(f"Профили LLM: {e}")
     except Exception as e:
         errors.append(f"Профили LLM: {type(e).__name__}: {e}")
+
     return errors
 
 
@@ -225,12 +236,14 @@ def validate_product_profiles(profiles: Dict[str, ProductProfile],
             if p.fallback_for_role(role) is None:
                 errors.append(f"Профиль '{key}': обязательная роль '{role}' "
                               f"не покрыта fallback-секциями")
-        # Правка 1.2: имена обязательных разделов должны быть известны досье
+        # Имена обязательных разделов должны быть известны досье
         for fact in product_required_facts(p):
             if fact not in known_sections:
                 errors.append(f"Профиль '{key}': неизвестный раздел досье "
                               f"в required_facts: '{fact}'. "
                               f"Допустимы: {', '.join(sorted(known_sections))}")
+        if not isinstance(product_generates_docx(p), bool):
+            errors.append(f"Профиль '{key}': generate_docx должен быть логическим")
     if cfg is not None:
         try:
             llm_profs = load_llm_profiles(cfg)
@@ -274,14 +287,13 @@ def describe_run(telemetry: Any, run_tag: Optional[str]) -> None:
         parts.append(f"продукт {info['product']}")
     if run_tag:
         parts.append(f"метка «{run_tag}»")
-    # Н6: разметка обрабатывается, теги не выводятся буквально
     console.print(f"[bold]{' | '.join(parts)}[/bold]")
 
 
 def report_completeness(dossier: Dossier, required: List[str],
                         note: str = "") -> List[str]:
     """
-    Правка 1.2: явное объявление пробелов перед планированием.
+    Явное объявление пробелов перед планированием.
     Возвращает перечень непокрытых разделов.
     """
     gaps = dossier.missing(required) if required else []
@@ -301,7 +313,6 @@ def report_completeness(dossier: Dossier, required: List[str],
 
 
 # ── запуск одного продукта ───────────────────────────────────
-
 
 async def run_product(product_key: str, cfg: Dict[str, Any],
                       profiles: Dict[str, ProductProfile], ws: Workspace,
@@ -332,11 +343,11 @@ async def run_product(product_key: str, cfg: Dict[str, Any],
 
     llm = LLMClient(pcfg, console=console, stop_event=stop_event)
 
-    # Правка 5: идентичность прогона попадает в каждую запись журнала
+    # Идентичность прогона попадает в каждую запись журнала
     telemetry = install_telemetry(llm, pcfg, ws.root / "llm_calls.jsonl",
-                                 product=product_key, run_tag=run_tag)
+                                  product=product_key, run_tag=run_tag)
     resolver = install_profiles(llm, pcfg, telemetry=telemetry, products=profiles)
-    # Правка 4: телеметрия знает, применён ли профиль фактически
+    # Телеметрия знает, применён ли профиль фактически
     telemetry.bind_resolver(resolver)
     resolver.set_context(product=product_key, override=llm_profile_override)
 
@@ -357,41 +368,35 @@ async def run_product(product_key: str, cfg: Dict[str, Any],
             if required_facts:
                 labels = ", ".join(SECTION_LABELS.get(k, k) for k in required_facts)
                 console.print(f"[dim]Обязательные разделы досье: {labels}[/dim]")
-
             with CallContext(telemetry, resolver, kind="tool_call"):
-                # Правка 1.3: единая фабрика инструментов — read_docs включён
+                # Единая фабрика инструментов — read_docs включён автоматически
                 ex = Explorer(pcfg, llm, build_tools(pcfg),
                               repo_path=str(repo), stop_event=stop_event)
-                # Правка 1.2: требования продукта передаются исследователю
+                # Требования продукта передаются исследователю
                 res = await ex.run(load_prompt(profile.explore_task),
                                    required_facts=required_facts or None)
-
             if not res.usable:
                 result["detail"] = f"исследование не дало пригодного досье: {res.status}"
                 console.print(f"[red]❌ {result['detail']}[/red]")
                 return result
-
             dossier = res.dossier
-            # Эшелон 2: детерминированный перечень выходных артефактов продукта
-            dossier.fill_product_outputs(profile, workdir)            
+            # Детерминированный перечень выходных артефактов продукта
+            dossier.fill_product_outputs(profile, workdir)
             dossier.save(dossier_path)
-
             force = True
             console.print(f"[green]Досье: {dossier.summary()}[/green]")
-
             if getattr(res, "prescanned", 0):
                 console.print(f"[dim]Предскан AST: модулей {res.prescanned} "
                               f"(шаги агента на analyze_python не потрачены)[/dim]")
             if getattr(res, "completion_rounds", 0):
                 console.print(f"[dim]Добор обязательных разделов: "
                               f"{res.completion_rounds}[/dim]")
-
             result["missing_facts"] = report_completeness(
                 dossier, required_facts, res.completeness_note())
             result["dossier_complete"] = not result["missing_facts"]
         else:
             dossier = Dossier.load(dossier_path)
-            # Эшелон 2: даже для кэшированного досье актуализируем выходы
+            # Даже для кэшированного досье актуализируем перечень выходов
             dossier.fill_product_outputs(profile, workdir)
             fresh = check_freshness(dossier, repo, dossier_path)
             if fresh.known and fresh.stale:
@@ -404,7 +409,7 @@ async def run_product(product_key: str, cfg: Dict[str, Any],
         if not dossier.subsystems.subsystems or force:
             with CallContext(telemetry, resolver, kind="subsystems"):
                 mapper = SubsystemMapper(llm, pcfg,
-                                        log_path=ws.log("subsystems", product_key))
+                                         log_path=ws.log("subsystems", product_key))
                 dossier.subsystems = await mapper.map(dossier)
             dossier.save(dossier_path)
 
@@ -460,19 +465,23 @@ async def run_product(product_key: str, cfg: Dict[str, Any],
                           sections_total=report.sections_total,
                           has_mermaid=report.has_mermaid,
                           status=status_text(report.status))
-
-            md_path = report.path
-            docx_path = md_path.with_suffix(".docx")
-            conv = convert_md_to_docx(md_path, docx_path, title=profile.title,
-                                      requisites=pcfg.get("requisites", {}))
-            result["docx_path"] = str(conv.path)
-            result["docx_ok"] = conv.ok
-            if conv.ok:
-                console.print(f"[green]📑 DOCX: {conv.path} "
-                              f"(заголовков {conv.headings}, таблиц {conv.tables}, "
-                              f"пометок [УТОЧНИТЬ] {conv.placeholders})[/green]")
+            if product_generates_docx(profile):
+                md_path = report.path
+                docx_path = md_path.with_suffix(".docx")
+                conv = convert_md_to_docx(md_path, docx_path, title=profile.title,
+                                          requisites=pcfg.get("requisites", {}))
+                result["docx_path"] = str(conv.path)
+                result["docx_ok"] = conv.ok
+                if conv.ok:
+                    console.print(f"[green]📑 DOCX: {conv.path} "
+                                  f"(заголовков {conv.headings}, таблиц {conv.tables}, "
+                                  f"пометок [УТОЧНИТЬ] {conv.placeholders})[/green]")
+                else:
+                    console.print(f"[red]❌ DOCX не собран: {conv.detail}[/red]")
             else:
-                console.print(f"[red]❌ DOCX не собран: {conv.detail}[/red]")
+                result["docx_ok"] = False
+                console.print(f"[dim]📑 DOCX не формируется: режим «{product_key}» "
+                              f"выдаёт только Markdown (generate_docx: false)[/dim]")
 
         result["retry_stages"] = manifest.stats().get("retry_stages", {})
         return result
@@ -529,7 +538,6 @@ async def run_product(product_key: str, cfg: Dict[str, Any],
 
 # ── главный цикл ─────────────────────────────────────────────
 
-
 async def main_async(args: argparse.Namespace) -> int:
     cfg_path = Path(args.config)
     if not cfg_path.is_file():
@@ -561,7 +569,7 @@ async def main_async(args: argparse.Namespace) -> int:
             console.print(f"  • {e}")
         return 1
 
-    # Правка 1.3 + Б1: свои выводы исключаются по пути, каталог docs остаётся видимым
+    # Свои выводы исключаются по пути; каталог docs остаётся видимым
     out_dir = output_dir_of(cfg)
     excluded = register_own_outputs(profiles, out_dir)
     console.print(f"[dim]Собственные выводы исключены из анализа: "
@@ -578,7 +586,7 @@ async def main_async(args: argparse.Namespace) -> int:
 
     try:
         product_keys = resolve_products(profiles, requested=args.product,
-                                       interactive=sys.stdin.isatty())
+                                        interactive=sys.stdin.isatty())
     except SelectionError as e:
         console.print(f"[red]{e}[/red]")
         return 1
@@ -656,7 +664,6 @@ async def main_async(args: argparse.Namespace) -> int:
     console.print(f"\n{'=' * 60}")
     console.print("[bold]📊 ИТОГ[/bold]")
     console.print(f"{'=' * 60}")
-
     all_ok = True
     for r in results:
         status = status_text(r.get("status"))
@@ -672,7 +679,6 @@ async def main_async(args: argparse.Namespace) -> int:
                 extra_parts.append("(dry-run)")
             extra = " → " + ", ".join(extra_parts) if extra_parts else ""
             console.print(f"  {mark} {r['product']} [{label}]{extra}", markup=False)
-
             stats = []
             if r.get("run_id"):
                 stats.append(f"прогон {r['run_id']}")
@@ -684,19 +690,16 @@ async def main_async(args: argparse.Namespace) -> int:
                 stats.append(f"ограничений бюджета: {r['budget_clamped']}")
             if stats:
                 console.print(f"     [dim]{'; '.join(stats)}[/dim]")
-
             by_profile = r.get("profiles_by_name") or {}
             if by_profile:
                 parts = ", ".join(f"{k}: {v}" for k, v in sorted(by_profile.items()))
                 console.print(f"     [dim]профили: {parts}[/dim]")
-
             stages = r.get("retry_stages") or {}
             notable = {k: v for k, v in stages.items() if k != "initial"}
             if notable:
                 parts = ", ".join(f"{k}: {v}" for k, v in sorted(notable.items()))
                 console.print(f"     [dim]ступени повторов: {parts}[/dim]")
-
-            # Правка 1.2: полнота свидетельств видна в итоге, а не только в логе
+            # Полнота свидетельств видна в итоге, а не только в логе
             gaps = r.get("missing_facts") or []
             if gaps:
                 labels = ", ".join(SECTION_LABELS.get(k, k) for k in gaps)
@@ -712,8 +715,9 @@ async def main_async(args: argparse.Namespace) -> int:
     console.print(f"[dim]Журнал вызовов: {journal}[/dim]")
     last_run = next((r.get("run_id") for r in reversed(results) if r.get("run_id")), None)
     if last_run:
-        console.print(f"[dim]Сводка этого прогона: python llm_report.py . --run {last_run}[/dim]")
-    console.print(f"[dim]Все прогоны: python llm_report.py . --list-runs[/dim]")
+        console.print(f"[dim]Сводка этого прогона: "
+                      f"python llm_report.py {repo} --run {last_run}[/dim]")
+    console.print(f"[dim]Все прогоны: python llm_report.py {repo} --list-runs[/dim]")
     return 0 if all_ok else 1
 
 

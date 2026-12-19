@@ -26,8 +26,16 @@ agent.py — исследователь репозитория (Explorer).
     чтобы модель не тратила шаги на повторные поиски;
   - предскан AST выполняется до цикла агента и освобождает шаги;
   - единый инструмент read_file принимает опциональные параметры диапазона;
-  - добора excerpts по инвентарю выбирает модули ядра конвейера по графу,
+  - добор excerpts по инвентарю выбирает модули ядра конвейера по графу,
     а не по объёму: утилиты не вытесняют builder/planner/assembler.
+
+Защита от зацикливания поисков: grep, не давший результатов несколько раз
+подряд по одной области, блокируется для этой области. Дедупликация ловит
+повтор тех же аргументов, но не перебор разных паттернов по одному файлу —
+именно он сжигал шаги. Блок снимается после чтения этого файла.
+
+Лимит шагов адаптируется к размеру репозитория после предскана: крупный
+репозиторий не должен упираться в лимит, заданный для небольшого.
 """
 from __future__ import annotations
 
@@ -71,6 +79,9 @@ MAX_COMPLETION_ROUNDS = 2         # сколько раз принудитель
 EXCERPT_DOBOR_MODULES = 3         # сколько модулей читать при доборе excerpts
 EXCERPT_DOBOR_LINES = 120         # размер диапазона чтения тела
 MAX_TRUNCATED_RETRIES = 2         # сколько раз разрешить повтор усечённого вызова
+MAX_GREP_FAILURES = 3             # неудачных поисков по области до блокировки
+DEFAULT_STEPS_PER_MODULE = 1.0    # добавочных шагов на модуль сверх базового лимита
+DEFAULT_MAX_STEPS_CAP = 100       # потолок адаптивного лимита шагов
 
 # Разделы, заполняемые конвейером, а не инструментами агента.
 # graph строится предсканом, product_outputs — из профиля продукта в main.py.
@@ -127,7 +138,8 @@ class Explorer:
                  tools: List[Tool], repo_path: str = ".",
                  stop_event: Optional[asyncio.Event] = None):
         acfg = config.get("agent", {}) or {}
-        self.max_steps = int(acfg.get("max_steps", 25))
+        self.max_steps_base = int(acfg.get("max_steps", 25))
+        self.max_steps = self.max_steps_base
         self.max_parse_failures = int(acfg.get("max_parse_failures", 3))
         self.max_degenerations = int(acfg.get("max_degenerations", 2))
         self.obs_preview_chars = int(acfg.get("obs_preview_chars", 200))
@@ -146,6 +158,20 @@ class Explorer:
         self.max_completion_rounds = int(acfg.get(
             "max_completion_rounds", MAX_COMPLETION_ROUNDS))
         self.inventory_chars = int(acfg.get("inventory_chars", 2000))
+
+        # Лимит шагов под размер репозитория: базовый лимит из конфига —
+        # нижняя граница, число модулей из предскана поднимает её до потолка.
+        self.adaptive_steps = bool(acfg.get("adaptive_steps", True))
+        self.steps_per_module = float(acfg.get(
+            "steps_per_module", DEFAULT_STEPS_PER_MODULE))
+        self.max_steps_cap = int(acfg.get("max_steps_cap", DEFAULT_MAX_STEPS_CAP))
+
+        # Размер добора excerpts настраивается без правки кода
+        self.excerpt_dobor_modules = int(acfg.get(
+            "excerpt_dobor_modules", EXCERPT_DOBOR_MODULES))
+        self.excerpt_dobor_lines = int(acfg.get(
+            "excerpt_dobor_lines", EXCERPT_DOBOR_LINES))
+        self.max_grep_failures = int(acfg.get("max_grep_failures", MAX_GREP_FAILURES))
 
         self.llm = llm
         self.stop_event = stop_event
@@ -172,6 +198,9 @@ class Explorer:
         self.forced_sections: Set[str] = set()
         self._truncated_retry_count: Dict[str, int] = {}
         self._read_docs_done: bool = False
+        # Неудачные поиски по области и заблокированные области
+        self._grep_failures: Dict[str, int] = {}
+        self._grep_blocked: Set[str] = set()
 
     # ── служебное ────────────────────────────────────────────
 
@@ -195,7 +224,6 @@ class Explorer:
         limit = self.max_observation_chars
         if limit <= 0 or len(human) <= limit:
             return human
-        dropped = len(human) - limit
         return (human[:limit] +
                 f"\n\n[…вывод сокращён для истории. Полные факты уже сохранены в досье "
                 f"и будут использованы при генерации. Если нужны конкретные строки кода — "
@@ -223,6 +251,36 @@ class Explorer:
                 f"контекста. Порог {self.warn_large_read_threshold} строк; "
                 f"читай конкретные функции.", style="yellow", markup=False)
             self._log(f"LARGE READ {path} {span} строк")
+
+    @staticmethod
+    def _grep_scope(args: Dict[str, Any]) -> str:
+        """Область поиска: путь из аргументов, нормализованный."""
+        return str(args.get("path") or ".").replace("\\", "/").strip() or "."
+
+    def _note_grep_result(self, args: Dict[str, Any], obs: str) -> None:
+        """
+        Считает неудачные поиски по области. После max_grep_failures подряд
+        область блокируется: перебор паттернов по одному файлу тратит шаги,
+        а сведений не даёт. Успешный поиск счётчик области сбрасывает.
+        """
+        scope = self._grep_scope(args)
+        failed = ("не найден" in obs) or ("Некорректный regex" in obs)
+        if not failed:
+            self._grep_failures.pop(scope, None)
+            return
+        self._grep_failures[scope] = self._grep_failures.get(scope, 0) + 1
+        if self._grep_failures[scope] >= self.max_grep_failures:
+            self._grep_blocked.add(scope)
+            self._log(f"GREP BLOCKED: {scope} "
+                      f"({self._grep_failures[scope]} неудач подряд)")
+
+    def _release_grep_scope(self, path: str) -> None:
+        """Чтение файла снимает блок с его области: поиск снова осмыслен."""
+        scope = str(path or ".").replace("\\", "/").strip() or "."
+        if scope in self._grep_blocked:
+            self._grep_blocked.discard(scope)
+            self._grep_failures.pop(scope, None)
+            self._log(f"GREP UNBLOCKED: {scope} после чтения файла")
 
     def _print_stats(self, dossier: Optional[Dossier] = None,
                      required: Optional[List[str]] = None) -> None:
@@ -264,6 +322,10 @@ class Explorer:
                         f"Читай конкретные функции, а не целые файлы.",
                         style="yellow", markup=False)
                     self._log(f"CONTEXT SKEW: {top_name} {share:.0%}")
+
+        if self._grep_blocked:
+            console.print("  [dim]поиск заблокирован по областям: "
+                          + ", ".join(sorted(self._grep_blocked)) + "[/dim]")
 
         if dossier is not None and required:
             gaps = dossier.missing(required)
@@ -388,7 +450,7 @@ class Explorer:
         mods = sorted(dossier.modules.values(),
                       key=lambda m: (m.path not in core, -m.loc))
         added = False
-        for m in mods[:EXCERPT_DOBOR_MODULES]:
+        for m in mods[:self.excerpt_dobor_modules]:
             first_line = None
             for c in m.classes:
                 if c.line and (first_line is None or c.line < first_line):
@@ -398,7 +460,7 @@ class Explorer:
                     first_line = f.line
             if first_line is None:
                 first_line = 1
-            end_line = min(first_line + EXCERPT_DOBOR_LINES - 1, m.loc)
+            end_line = min(first_line + self.excerpt_dobor_lines - 1, m.loc)
             args = {"path": m.path, "start_line": first_line, "end_line": end_line}
             sig = "read_file:" + json.dumps(args, sort_keys=True, ensure_ascii=False)
             if sig not in self.previous_calls:
@@ -411,7 +473,7 @@ class Explorer:
         return ("Исследование нельзя завершить: не собраны обязательные разделы — "
                 f"{labels}. Их инструменты поставлены в очередь и будут выполнены. "
                 "После них продолжай читать код и документацию либо заверши работу "
-                'сигналом {"action":"finish"}.' )
+                'сигналом {"action":"finish"}.')
 
     # ── основной цикл ────────────────────────────────────────
 
@@ -428,6 +490,7 @@ class Explorer:
         required = [k for k in dict.fromkeys(required_facts or DEFAULT_REQUIRED_FACTS)
                     if k not in PIPELINE_FILLED_FACTS]
         builder = DossierBuilder(repo_path=str(self.repo_path))
+        self.max_steps = self.max_steps_base
         self.previous_calls.clear()
         self.pending_calls.clear()
         self.tool_stats.clear()
@@ -436,6 +499,8 @@ class Explorer:
         self.prescanned_calls.clear()
         self.forced_sections.clear()
         self._read_docs_done = False
+        self._grep_failures.clear()
+        self._grep_blocked.clear()
         observations: List[Dict[str, Any]] = []
         parse_failures = degenerations = 0
         completion_rounds = 0
@@ -458,6 +523,18 @@ class Explorer:
                               + " — шаги агента на analyze_python не тратятся[/dim]")
                 self._log(f"PRESCAN: {prescanned} модулей, failed={failed}")
                 inventory = builder.inventory_summary(self.inventory_chars)
+
+                # Лимит шагов под размер репозитория: базовый лимит — нижняя
+                # граница, крупные репозитории получают добавочные шаги.
+                if self.adaptive_steps and prescanned:
+                    need = self.max_steps_base + int(prescanned * self.steps_per_module)
+                    adjusted = min(self.max_steps_cap, max(self.max_steps_base, need))
+                    if adjusted != self.max_steps:
+                        console.print(f"[dim]Лимит шагов: {self.max_steps} → {adjusted} "
+                                      f"(модулей {prescanned})[/dim]")
+                        self._log(f"STEP LIMIT ADJUSTED: "
+                                  f"{self.max_steps} → {adjusted}")
+                        self.max_steps = adjusted
             except Exception as e:
                 console.print(f"[yellow]⚠ Предскан AST не выполнен: "
                               f"{type(e).__name__}: {e}[/yellow]")
@@ -570,6 +647,18 @@ class Explorer:
                     console.print("❌ блок read_docs (повторный поиск)", style="red")
                     self._log("READ_DOCS BLOCKED: повторный вызов после завершения поиска")
 
+                # Защита от перебора паттернов по одной области
+                elif name == "grep" and self._grep_scope(args) in self._grep_blocked:
+                    scope = self._grep_scope(args)
+                    fails = self._grep_failures.get(scope, self.max_grep_failures)
+                    obs = (f"❌ СИСТЕМНЫЙ БЛОК: поиск по «{scope}» не дал результатов "
+                           f"{fails} раз подряд. Перебор паттернов по этой области "
+                           f"тратит шаги и не добавляет сведений. "
+                           f"Читай файл через read_file с start_line/end_line "
+                           f"или ищи в другой области.")
+                    console.print(f"❌ блок grep (область {scope})", style="red")
+                    self._log(f"GREP BLOCK HIT: {scope}")
+
                 elif name not in self.tools:
                     obs = (f"Инструмент '{name}' не существует. "
                            f"Доступны: {', '.join(self.tools)} или finish.")
@@ -630,6 +719,11 @@ class Explorer:
                         self._read_docs_done = True
                         found = "ПРОЕКТНАЯ ДОКУМЕНТАЦИЯ" in obs and "не найдена" not in obs
                         self._log(f"READ_DOCS DONE: {'найдена' if found else 'не найдена'}")
+
+                    if name == "grep":
+                        self._note_grep_result(args, obs)
+                    elif name == "read_file":
+                        self._release_grep_scope(str(args.get("path") or "."))
 
                 human, _ = split_observation(obs)
                 console.print(human[:self.obs_preview_chars], style="dim", markup=False)
